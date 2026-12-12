@@ -256,6 +256,24 @@ var ACCIONES = {
       })
     };
   },
+  resumenGlobal: function (d) {
+    exigirDueno_(d);
+    var ini = new Date(); ini.setHours(0, 0, 0, 0);
+    var hoy = ini.getTime();
+    var mes = new Date(ini.getFullYear(), ini.getMonth(), 1).getTime();
+    return restaurantes_().filter(function (r) { return r.activo === true || r.activo === 'TRUE'; }).map(function (r) {
+      var o = { id: String(r.id), nombre: String(r.nombre), hoyN: 0, hoyV: 0, mesN: 0, mesV: 0, ultimo: 0 };
+      try {
+        filas_(SpreadsheetApp.openById(r.hojaId).getSheetByName('Pedidos')).forEach(function (f) {
+          var t = num_(f.fecha), v = num_(f.total);
+          if (t > o.ultimo) o.ultimo = t;
+          if (t >= mes) { o.mesN++; o.mesV += v; }
+          if (t >= hoy) { o.hoyN++; o.hoyV += v; }
+        });
+      } catch (e) { o.error = true; }
+      return o;
+    });
+  },
   crearRestaurante: function (d) {
     exigirDueno_(d);
     var nombre = txt_(d.nombre, 80);
@@ -392,11 +410,17 @@ var ACCIONES = {
   /* ---------- Administrador del restaurante (PIN admin) ---------- */
   dashboard: function (d) {
     exigirAdmin_(d);
-    var dias = Math.max(1, Math.min(366, num_(d.dias) || 1));
-    var desde = new Date(); desde.setHours(0, 0, 0, 0); desde = desde.getTime() - (dias - 1) * 86400000;
+    var desde = num_(d.desde), hasta = num_(d.hasta);
+    if (!desde || !hasta || hasta <= desde) throw new Error('Fechas no válidas');
+    if (hasta - desde > 400 * 86400000) throw new Error('Elige un periodo de máximo un año.');
+    var antes = desde - (hasta - desde);
     var ss = ss_(d.r);
-    var lista = filas_(ss.getSheetByName('Pedidos')).map(pedidoObj_).filter(function (o) { return o.t >= desde; });
-    return { pedidos: lista };
+    var todos = filas_(ss.getSheetByName('Pedidos')).map(pedidoObj_);
+    var lista = todos.filter(function (o) { return o.t >= desde && o.t < hasta; });
+    var prev = todos.filter(function (o) { return o.t >= antes && o.t < desde; });
+    var cat = {};
+    leerMenu_(ss).forEach(function (m) { cat[m.nombre] = m.categoria; });
+    return { pedidos: lista, anterior: { pedidos: prev.length, ventas: prev.reduce(function (a, o) { return a + o.total; }, 0) }, categorias: cat };
   },
   menuAdmin: function (d) {
     exigirAdmin_(d);

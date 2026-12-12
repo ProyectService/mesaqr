@@ -30,7 +30,7 @@ main{max-width:1240px;margin:auto;padding:16px}
 .tag{display:inline-block;padding:3px 10px;border-radius:99px;font-size:13px;font-weight:600;white-space:nowrap}
 .t-nuevo{background:var(--red)}.t-preparando{background:var(--amber)}.t-listo{background:var(--green)}.t-entregado{background:var(--line)}
 .cats{display:flex;gap:6px;overflow-x:auto;padding:4px 0 10px}
-.cats button{min-height:38px;border-radius:99px;white-space:nowrap}
+.cats button{flex:none;min-height:38px;border-radius:99px;white-space:nowrap}
 .item{display:flex;gap:12px;align-items:center}
 .pic{flex:none;width:64px;height:64px;border-radius:14px;background:var(--soft);display:grid;place-items:center;font:800 22px "Inter Tight";color:var(--brand2);overflow:hidden}
 .pic img{width:100%;height:100%;object-fit:cover}
@@ -46,7 +46,7 @@ main{max-width:1240px;margin:auto;padding:16px}
 .order{border-left:5px solid var(--brand)}
 .order li{font-size:17px}.order ul{padding-left:0;list-style:none;margin:8px 0}
 .note{color:#b91c1c;font-size:14px;margin-left:24px}
-.kpis{display:grid;gap:12px;grid-template-columns:repeat(4,minmax(0,1fr))}
+.kpis{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr))}
 .kpis b{display:block;font:800 28px "Inter Tight"}
 .row{display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap}
 .hbar{display:grid;grid-template-columns:minmax(0,9em) minmax(0,1fr) auto;gap:8px;align-items:center;font-size:14px;margin:6px 0}
@@ -63,7 +63,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}th{text-align:left;colo
 .llevar{background:#1d4ed8;color:#fff}
 .seg{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px}.seg button{min-height:52px;line-height:1.2;padding:6px 10px}
 .flash{animation:fl 1s 3}@keyframes fl{50%{background:var(--green)}}
-@media(max-width:800px){.cols{grid-template-columns:minmax(0,1fr)}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:800px){.cols{grid-template-columns:minmax(0,1fr)}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpis b{font-size:22px}}
 @media(max-width:600px){.stack thead{display:none}.stack tr{display:grid;padding-block:8px}.stack td{border:0;padding:2px 0}}
 @media print{header,.noprint{display:none!important}body{background:#fff}main{padding:0}.qr{border:2px solid #000}}
 </style>
@@ -79,7 +79,7 @@ var BOOT = "__BOOT__";
 var $ = function(s){return document.querySelector(s)};
 var esc = function(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})};
 var money = function(n){return "$"+Number(n||0).toFixed(2)};
-var ago = function(t){var m=Math.floor((Date.now()-t)/60000);return m<1?"ahora":m<60?"hace "+m+" min":"hace "+Math.floor(m/60)+" h"};
+var ago = function(t){var m=Math.floor((Date.now()-t)/60000);return m<1?"ahora":m<60?"hace "+m+" min":m<1440?"hace "+Math.floor(m/60)+" h":"hace "+Math.floor(m/1440)+" días"};
 var LABEL = {nuevo:"Nuevo",preparando:"En preparación",listo:"Listo para servir",entregado:"Entregado"};
 var CALL = {mesero:"Llama al mesero",cuenta:"Pide la cuenta",tomar_pedido:"Quiere que le tomen el pedido"};
 var S = {}; // estado de la pantalla
@@ -157,7 +157,7 @@ function renderCliente(){
 
 /* ======================= PERSONAL (cocina, meseros, admin) ======================= */
 function iniciarPersonal(){
-  S={modo:"personal",pin:store("pin-"+BOOT.r)||"",tab:BOOT.p||"",version:"",pedidos:[],llamadas:[],prevNew:null,prevCalls:null,dias:1};
+  S={modo:"personal",pin:store("pin-"+BOOT.r)||"",tab:BOOT.p||"",version:"",pedidos:[],llamadas:[],prevNew:null,prevCalls:null,rango:"hoy"};
   if(!S.pin) return pantallaPin();
   call("entrar",{r:BOOT.r,pin:S.pin}).then(entrado).catch(function(e){store("pin-"+BOOT.r,null);pantallaPin(e.message)});
 }
@@ -232,28 +232,60 @@ function renderTablero(){
         (nombres.length>1?'<button class="p" style="width:100%;margin-top:10px" data-a="cobrar" data-t="'+esc(t)+'">Cobrar toda la mesa junta</button>':'')+'</div>'}).join(""):'<p class="mute">No hay cuentas abiertas</p>')+'</div>';
   }
 }
-function cargarDashboard(){
-  app.innerHTML='<p class="mute">Cargando ventas…</p>';
-  call("dashboard",{r:BOOT.r,pin:S.pin,dias:S.dias}).then(function(d){if(S.tab==="dashboard")renderDashboard(d.pedidos)}).catch(fail);
+function ymd(d){return d.getFullYear()+"-"+("0"+(d.getMonth()+1)).slice(-2)+"-"+("0"+d.getDate()).slice(-2)}
+function deYmd(t){var p=t.split("-");return new Date(+p[0],+p[1]-1,+p[2])}
+var RANGOS=[["hoy","Hoy"],["ayer","Ayer"],["7","7 días"],["mes","Este mes"],["mespasado","Mes pasado"],["custom","Elegir fechas"]];
+function rango(){
+  var h=new Date();h.setHours(0,0,0,0);var D=86400000,r=S.rango||"hoy";
+  if(r==="hoy")return [h.getTime(),h.getTime()+D];
+  if(r==="ayer")return [h.getTime()-D,h.getTime()];
+  if(r==="7")return [h.getTime()-6*D,h.getTime()+D];
+  if(r==="mes")return [new Date(h.getFullYear(),h.getMonth(),1).getTime(),h.getTime()+D];
+  if(r==="mespasado")return [new Date(h.getFullYear(),h.getMonth()-1,1).getTime(),new Date(h.getFullYear(),h.getMonth(),1).getTime()];
+  return [deYmd(S.desdeStr).getTime(),deYmd(S.hastaStr).getTime()+D];
 }
-function renderDashboard(lista){
-  var sales=0,paid=0,top={},byT={},byH={};
-  lista.forEach(function(o){sales+=o.total;if(o.cobrado)paid+=o.total;byT[o.mesa]=(byT[o.mesa]||0)+o.total;
-    o.items.forEach(function(i){top[i.n]=(top[i.n]||0)+i.q});
-    var k=S.dias===1?new Date(o.t).getHours()+":00":o.dia; byH[k]=(byH[k]||0)+o.total;});
-  var tl=Object.keys(top).map(function(k){return [k,top[k]]}).sort(function(a,b){return b[1]-a[1]}).slice(0,8), mx=Math.max.apply(null,[1].concat(tl.map(function(x){return x[1]})));
-  var mt=Math.max.apply(null,[1].concat(Object.keys(byT).map(function(k){return byT[k]})));
-  var hk=Object.keys(byH).sort(function(a,b){return S.dias===1?parseInt(a)-parseInt(b):a<b?-1:1}), mh=Math.max.apply(null,[1].concat(hk.map(function(k){return byH[k]})));
-  var rangos=[[1,"Hoy"],[7,"7 días"],[30,"30 días"]];
-  app.innerHTML='<div class="row" style="margin-bottom:12px"><h1 class="big">Dashboard</h1><div class="cats" style="padding:0">'+rangos.map(function(r){return '<button class="'+(r[0]===S.dias?"p":"s")+'" data-a="dias" data-d="'+r[0]+'">'+r[1]+'</button>'}).join("")+'</div></div>'+
-  '<div class="kpis">'+[["Ventas",money(sales)],["Pedidos",lista.length],["Ticket promedio",money(lista.length?sales/lista.length:0)],["Cobrado",money(paid)]].map(function(k){return '<div class="card"><span class="mute">'+k[0]+'</span><b>'+k[1]+'</b></div>'}).join("")+'</div>'+
+function cargarDashboard(){
+  if(!S.desdeStr){var h=new Date();S.hastaStr=ymd(h);h.setDate(h.getDate()-6);S.desdeStr=ymd(h)}
+  var rg=rango();
+  app.innerHTML='<p class="mute">Cargando ventas…</p>';
+  call("dashboard",{r:BOOT.r,pin:S.pin,desde:rg[0],hasta:rg[1]}).then(function(d){if(S.tab==="dashboard")renderDashboard(d,rg)}).catch(fail);
+}
+function cambio(a,b){if(!b)return a?'<span class="mute">sin datos del periodo anterior</span>':"";var p=Math.round((a-b)/b*100);return '<span style="color:'+(p>=0?"#15803d":"#b91c1c")+';font-weight:600">'+(p>=0?"▲ ":"▼ ")+Math.abs(p)+'%</span> <span class="mute">vs periodo anterior</span>'}
+function barras(obj,fmt,orden,max){
+  var ks=Object.keys(obj);ks.sort(orden||function(a,b){return obj[b]-obj[a]});if(max)ks=ks.slice(0,max);
+  var mx=Math.max.apply(null,[1].concat(ks.map(function(k){return obj[k]})));
+  return ks.length?ks.map(function(k){return '<div class="hbar"><span>'+esc(k)+'</span><i style="width:'+(obj[k]/mx*100)+'%"></i><b>'+fmt(obj[k])+'</b></div>'}).join(""):'<p class="mute">Sin datos en este periodo</p>';
+}
+function renderDashboard(d,rg){
+  var lista=d.pedidos,cat=d.categorias||{};
+  var sales=0,paid=0,uds=0,top={},topV={},byT={},byH={},byD={},byC={},lle={n:0,v:0},aqui={n:0,v:0},sep=0;
+  var dias=Math.round((rg[1]-rg[0])/86400000);
+  lista.forEach(function(o){sales+=o.total;if(o.cobrado)paid+=o.total;byT[o.mesa]=(byT[o.mesa]||0)+o.total;if(o.cuenta)sep++;
+    var g=o.tipo==="llevar"?lle:aqui;g.n++;g.v+=o.total;
+    var h=new Date(o.t).getHours();var hk=("0"+h).slice(-2)+":00";byH[hk]=(byH[hk]||0)+1;
+    var dk=new Date(o.t).toLocaleDateString("es-SV",{weekday:"short",day:"2-digit",month:"2-digit"});byD[dk]=(byD[dk]||0)+o.total;
+    o.items.forEach(function(i){uds+=i.q;top[i.n]=(top[i.n]||0)+i.q;topV[i.n]=(topV[i.n]||0)+i.q*i.p;var c=cat[i.n]||"Otros";byC[c]=(byC[c]||0)+i.q*i.p})});
+  var porDia={};lista.forEach(function(o){var k=new Date(o.t);k.setHours(0,0,0,0);porDia[k.getTime()]=new Date(o.t).toLocaleDateString("es-SV",{weekday:"short",day:"2-digit",month:"2-digit"})});
+  var ordDia=function(a,b){var ka=0,kb=0;Object.keys(porDia).forEach(function(t){if(porDia[t]===a)ka=+t;if(porDia[t]===b)kb=+t});return ka-kb};
+  var pico=Object.keys(byH).sort(function(a,b){return byH[b]-byH[a]})[0];
+  var ant=d.anterior||{};
+  var titulo=(RANGOS.filter(function(r){return r[0]===S.rango})[0]||RANGOS[0])[1];
+  var kp=[["Ventas totales",money(sales),cambio(sales,ant.ventas)],["Pedidos",lista.length,cambio(lista.length,ant.pedidos)],["Ticket promedio",money(lista.length?sales/lista.length:0),""],["Productos vendidos",uds,""],
+    ["Cobrado",money(paid),""],["Por cobrar",money(sales-paid),""],["Para llevar",lle.n+" · "+money(lle.v),'<span class="mute">Comer aquí: '+aqui.n+" · "+money(aqui.v)+'</span>'],["Hora pico",pico||"—",pico?'<span class="mute">'+byH[pico]+' pedidos</span>':""]];
+  app.innerHTML='<div class="row" style="margin-bottom:8px"><h1 class="big">Dashboard</h1><span class="mute">'+new Date(rg[0]).toLocaleDateString("es-SV")+(dias>1?" al "+new Date(rg[1]-1).toLocaleDateString("es-SV"):"")+'</span></div>'+
+  '<div class="cats" style="padding:0 0 8px">'+RANGOS.map(function(r){return '<button class="'+(r[0]===(S.rango||"hoy")?"p":"s")+'" data-a="rango" data-r="'+r[0]+'">'+r[1]+'</button>'}).join("")+'</div>'+
+  (S.rango==="custom"?'<form class="card row" data-f="fechas" style="justify-content:flex-start;margin-bottom:10px"><div><label>Desde</label><input type="date" name="desde" value="'+S.desdeStr+'" required></div><div><label>Hasta</label><input type="date" name="hasta" value="'+S.hastaStr+'" required></div><button class="p" style="align-self:flex-end">Ver</button></form>':'')+
+  '<div class="kpis">'+kp.map(function(k){return '<div class="card"><span class="mute">'+k[0]+'</span><b>'+k[1]+'</b><div style="font-size:13px">'+k[2]+'</div></div>'}).join("")+'</div>'+
   '<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));margin-top:12px">'+
-  '<section class="card"><h3>Más vendidos</h3>'+(tl.length?tl.map(function(x){return '<div class="hbar"><span>'+esc(x[0])+'</span><i style="width:'+(x[1]/mx*100)+'%"></i><b>'+x[1]+'</b></div>'}).join(""):'<p class="mute">Aún no hay ventas en este periodo.</p>')+'</section>'+
-  '<section class="card"><h3>Ventas por '+(S.dias===1?"hora":"día")+'</h3>'+(hk.length?hk.map(function(k){return '<div class="hbar"><span>'+esc(k)+'</span><i style="width:'+(byH[k]/mh*100)+'%"></i><b>'+money(byH[k])+'</b></div>'}).join(""):'<p class="mute">Sin datos todavía</p>')+'</section>'+
-  '<section class="card"><h3>Ventas por mesa</h3>'+(Object.keys(byT).length?Object.keys(byT).sort().map(function(t){return '<div class="hbar"><span>'+esc(t)+'</span><i style="width:'+(byT[t]/mt*100)+'%"></i><b>'+money(byT[t])+'</b></div>'}).join(""):'<p class="mute">Sin datos todavía</p>')+'</section></div>'+
-  '<section class="card" style="margin-top:12px"><h3>Pedidos</h3><table class="stack"><thead><tr><th>#</th><th>Mesa</th><th>Fecha</th><th>Productos</th><th>Estado</th><th>Total</th></tr></thead><tbody>'+
-  (lista.slice().sort(function(a,b){return b.t-a.t}).slice(0,300).map(function(o){return '<tr><td><b>'+o.numero+'</b></td><td>'+esc(o.mesa)+'</td><td>'+new Date(o.t).toLocaleString("es-SV",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})+'</td><td>'+items(o)+'</td><td><span class="tag t-'+o.estado+'">'+LABEL[o.estado]+'</span>'+(o.cobrado?' <span class="mute">cobrado</span>':'')+'</td><td><b>'+money(o.total)+'</b></td></tr>'}).join("")||'<tr><td colspan="6" class="mute">Sin pedidos en este periodo</td></tr>')+
-  '</tbody></table></section>';
+  '<section class="card"><h3>Más vendidos (unidades)</h3>'+barras(top,function(v){return v},null,10)+'</section>'+
+  '<section class="card"><h3>Lo que más dinero deja</h3>'+barras(topV,money,null,10)+'</section>'+
+  (dias>1?'<section class="card"><h3>Ventas por día</h3>'+barras(byD,money,ordDia)+'</section>':'')+
+  '<section class="card"><h3>Pedidos por hora</h3>'+barras(byH,function(v){return v},function(a,b){return a<b?-1:1})+'</section>'+
+  '<section class="card"><h3>Ventas por categoría</h3>'+barras(byC,money)+'</section>'+
+  '<section class="card"><h3>Ventas por mesa</h3>'+barras(byT,money,function(a,b){return a.localeCompare(b,"es",{numeric:true})})+'</section></div>'+
+  '<section class="card" style="margin-top:12px"><div class="row"><h3>Pedidos ('+lista.length+')</h3><span class="mute">'+sep+' en cuenta separada</span></div><table class="stack"><thead><tr><th>#</th><th>Mesa</th><th>Fecha</th><th>Productos</th><th>Estado</th><th>Total</th></tr></thead><tbody>'+
+  (lista.slice().sort(function(a,b){return b.t-a.t}).slice(0,300).map(function(o){return '<tr><td><b>'+o.numero+'</b></td><td>'+esc(o.mesa)+(o.tipo==="llevar"?' <span class="tag llevar">Llevar</span>':'')+(o.cuenta?'<div class="mute">Cuenta: '+esc(o.cuenta)+'</div>':'')+'</td><td>'+new Date(o.t).toLocaleString("es-SV",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})+'</td><td>'+items(o)+'</td><td><span class="tag t-'+o.estado+'">'+LABEL[o.estado]+'</span>'+(o.cobrado?' <span class="mute">cobrado</span>':'')+'</td><td><b>'+money(o.total)+'</b></td></tr>'}).join("")||'<tr><td colspan="6" class="mute">Sin pedidos en este periodo</td></tr>')+
+  '</tbody></table>'+(lista.length>300?'<p class="mute">Se muestran los 300 más recientes. Todos están en la hoja de cálculo.</p>':'')+'</section>';
 }
 function cargarAdmin(){
   call("menuAdmin",{r:BOOT.r,pin:S.pin}).then(function(d){S.adm=d;if(S.tab==="menu")renderMenu();else if(S.tab==="mesas")renderMesas()}).catch(fail);
@@ -310,9 +342,21 @@ function pantallaClave(nueva,msg){
 function cargarRestaurantes(){
   call("listarRestaurantes",{clave:S.clave}).then(function(d){S.rest=d;renderDueno()}).catch(function(e){sessionStorage.removeItem("mesaqr-clave");S.clave="";pantallaClave(false,e.message)});
 }
+function cargarResumen(){
+  call("resumenGlobal",{clave:S.clave}).then(function(l){S.resumen=l;var b=$("#resumen");if(b)b.innerHTML=htmlResumen()}).catch(function(e){var b=$("#resumen");if(b)b.innerHTML='<p class="mute">'+esc(e.message)+'</p>'});
+}
+function htmlResumen(){
+  var l=S.resumen;if(!l)return '<p class="mute">Calculando ventas de todos tus restaurantes…</p>';
+  var t={hn:0,hv:0,mn:0,mv:0};l.forEach(function(r){t.hn+=r.hoyN;t.hv+=r.hoyV;t.mn+=r.mesN;t.mv+=r.mesV});
+  return '<div class="kpis">'+[["Restaurantes activos",l.length],["Pedidos hoy",t.hn],["Ventas hoy",money(t.hv)],["Pedidos este mes",t.mn],["Ventas este mes",money(t.mv)]].map(function(k){return '<div class="card"><span class="mute">'+k[0]+'</span><b>'+k[1]+'</b></div>'}).join("")+'</div>'+
+  (l.length?'<section class="card" style="margin-top:12px"><h3>Por restaurante</h3><table class="stack"><thead><tr><th>Restaurante</th><th>Pedidos hoy</th><th>Ventas hoy</th><th>Pedidos mes</th><th>Ventas mes</th><th>Último pedido</th></tr></thead><tbody>'+
+  l.slice().sort(function(a,b){return b.mesV-a.mesV}).map(function(r){return '<tr><td><b>'+esc(r.nombre)+'</b></td><td>'+r.hoyN+'</td><td>'+money(r.hoyV)+'</td><td>'+r.mesN+'</td><td><b>'+money(r.mesV)+'</b></td><td>'+(r.error?"No se pudo leer":r.ultimo?ago(r.ultimo):"Nunca")+'</td></tr>'}).join("")+'</tbody></table></section>':'');
+}
 function renderDueno(){
   var d=S.rest;
+  if(!S.resumen&&!S.resumenPedido){S.resumenPedido=true;cargarResumen()}
   app.innerHTML='<div class="row" style="margin-bottom:12px"><h1 class="big">Mis restaurantes</h1><a href="'+esc(d.control)+'" target="_blank" class="mute">Hoja de control</a></div>'+
+  '<div id="resumen" style="margin-bottom:16px">'+htmlResumen()+'</div>'+
   '<form class="card" data-f="crearRest" style="margin-bottom:16px"><h3>Agregar un restaurante nuevo</h3><p class="mute" style="margin:4px 0 0">Se crea su hoja con un menú de ejemplo, sus mesas con QR y sus PIN. Tarda unos 10 segundos.</p>'+
   '<div class="row" style="margin-top:8px;align-items:flex-end"><div style="flex:2;min-width:200px"><label>Nombre del restaurante</label><input name="nombre" required maxlength="80" placeholder="Ej. Pupusería La Esquina"></div>'+
   '<div style="flex:1;min-width:120px"><label>Cantidad de mesas</label><input name="mesas" type="number" min="1" max="100" value="6"></div><button class="p">Crear restaurante</button></div></form>'+
@@ -336,9 +380,10 @@ document.addEventListener("submit",function(e){
   else if(k==="crearClave"){if($("#clave").value!==$("#clave2").value){listo();return toast("Las dos claves no son iguales")}
     var c=$("#clave").value;call("crearClave",{clave:c}).then(function(){S.clave=c;sessionStorage.setItem("mesaqr-clave",c);cargarRestaurantes()}).catch(function(err){pantallaClave(true,err.message)})}
   else if(k==="clave"){S.clave=$("#clave").value;sessionStorage.setItem("mesaqr-clave",S.clave);cargarRestaurantes()}
-  else if(k==="crearRest"){btn.textContent="Creando… (unos segundos)";call("crearRestaurante",{clave:S.clave,nombre:v("nombre"),mesas:v("mesas")}).then(function(){toast("¡Restaurante creado!");cargarRestaurantes()}).catch(function(err){listo();btn.textContent="Crear restaurante";toast(err.message)})}
+  else if(k==="crearRest"){btn.textContent="Creando… (unos segundos)";call("crearRestaurante",{clave:S.clave,nombre:v("nombre"),mesas:v("mesas")}).then(function(){toast("¡Restaurante creado!");S.resumen=null;S.resumenPedido=false;cargarRestaurantes()}).catch(function(err){listo();btn.textContent="Crear restaurante";toast(err.message)})}
   else if(k==="producto"){var e0=S.editando||{};call("guardarProducto",{r:BOOT.r,pin:S.pin,producto:{id:e0.id||"",nombre:v("nombre"),categoria:v("categoria"),precio:v("precio"),descripcion:v("descripcion"),foto:v("foto"),disponible:e0.id?e0.disponible:true,orden:e0.orden||0}})
     .then(function(){toast("Guardado");S.editando=null;cargarAdmin()}).catch(function(err){listo();toast(err.message)})}
+  else if(k==="fechas"){if(v("hasta")<v("desde")){listo();return toast("La fecha final va después de la inicial")}S.desdeStr=v("desde");S.hastaStr=v("hasta");cargarDashboard()}
   else if(k==="mesa"){call("guardarMesa",{r:BOOT.r,pin:S.pin,nombre:v("nombre")}).then(function(){toast("Mesa agregada");cargarAdmin()}).catch(function(err){listo();toast(err.message)})}
 });
 document.addEventListener("click",function(e){
@@ -369,7 +414,7 @@ document.addEventListener("click",function(e){
   else if(a==="mover"){el.disabled=true;var o=S.pedidos.filter(function(x){return x.id===d.id})[0];if(o)o.estado=d.s;renderTablero();call("mover",{r:BOOT.r,pin:S.pin,id:d.id,estado:d.s}).catch(function(err){toast(err.message)}).then(function(){S.version="";cargarTablero()})}
   else if(a==="atender"){S.llamadas=S.llamadas.filter(function(x){return x.id!==d.id});renderTablero();call("atender",{r:BOOT.r,pin:S.pin,id:d.id}).catch(function(err){toast(err.message)}).then(function(){S.version="";cargarTablero()})}
   else if(a==="cobrar"){el.disabled=true;var cobro={r:BOOT.r,pin:S.pin,mesa:d.t};if(d.c!==undefined)cobro.cuenta=d.c;call("cobrar",cobro).then(function(){toast(d.c?"Cuenta de "+d.c+" cobrada":"Cuenta de "+d.t+" cobrada");S.version="";cargarTablero()}).catch(function(err){el.disabled=false;toast(err.message)})}
-  else if(a==="dias"){S.dias=+d.d;cargarDashboard()}
+  else if(a==="rango"){S.rango=d.r;cargarDashboard()}
   else if(a==="editar"){S.editando=S.adm.menu.filter(function(m){return m.id===d.id})[0];renderMenu();scrollTo(0,0)}
   else if(a==="cancelarEd"){S.editando=null;renderMenu()}
   else if(a==="disp"){var m=S.adm.menu.filter(function(x){return x.id===d.id})[0];m.disponible=!m.disponible;renderMenu();call("guardarProducto",{r:BOOT.r,pin:S.pin,producto:m}).catch(function(err){toast(err.message);cargarAdmin()})}
