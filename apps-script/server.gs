@@ -1,0 +1,456 @@
+/***********************************************************************
+ *  MesaQR · Pedidos por QR para restaurantes (versión Google Apps Script)
+ *  Pega TODO este archivo en un proyecto nuevo de script.google.com,
+ *  guarda e implementa como "Aplicación web". No hay que tocar nada más.
+ ***********************************************************************/
+
+var VERSION_MESAQR = '1.0';
+
+/* ====================== Entrada de la aplicación web ====================== */
+
+function doGet(e) {
+  var p = (e && e.parameter) || {};
+  var boot = {
+    url: ScriptApp.getService().getUrl(),
+    r: String(p.r || ''),
+    mesa: String(p.mesa || ''),
+    p: String(p.p || '')
+  };
+  var bootTxt = JSON.stringify(boot).replace(/</g, '\\u003c');
+  var html = HTML_APP.replace('"__BOOT__"', function () { return bootTxt; });
+  return HtmlService.createHtmlOutput(html)
+    .setTitle('MesaQR')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover')
+    .addMetaTag('google', 'notranslate')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+/** Único punto de entrada para el navegador (google.script.run.api). */
+function api(accion, d) {
+  d = d || {};
+  try {
+    var f = ACCIONES[accion];
+    if (!f) throw new Error('Acción desconocida');
+    return { ok: true, data: f(d) };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) };
+  }
+}
+
+/** Opcional: ejecútalo desde el editor para autorizar y crear la hoja de control. */
+function instalar() {
+  hojaControl_();
+  Logger.log('Listo. Ahora implementa como Aplicación web.');
+}
+
+/* ============================ Utilidades ============================ */
+
+var TZ = 'America/El_Salvador';
+var ESTADOS = ['nuevo', 'preparando', 'listo', 'entregado'];
+var TIPOS_LLAMADA = { mesero: 1, cuenta: 1, tomar_pedido: 1 };
+
+function props_() { return PropertiesService.getScriptProperties(); }
+function uid_() { return Utilities.getUuid().replace(/-/g, '').slice(0, 12); }
+function hoy_() { return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd'); }
+function txt_(v, max) {
+  var s = String(v == null ? '' : v).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, max || 200);
+  if (/^[=+\-@]/.test(s)) s = "'" + s; // evita fórmulas en la hoja
+  return s;
+}
+function num_(v) { var n = Number(v); return isFinite(n) ? n : 0; }
+function pin_() { return String(Math.floor(1000 + Math.random() * 9000)); }
+function hash_(s) {
+  var b = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, 'mesaqr:' + s);
+  return b.map(function (x) { return ('0' + (x & 255).toString(16)).slice(-2); }).join('');
+}
+function conLock_(fn) {
+  var l = LockService.getScriptLock();
+  l.waitLock(20000);
+  try { return fn(); } finally { l.releaseLock(); }
+}
+
+/* Lee una hoja como lista de objetos usando la fila 1 como encabezados. */
+function filas_(sh, desde) {
+  var last = sh.getLastRow();
+  if (last < 2) return [];
+  var start = Math.max(2, desde ? last - desde + 1 : 2);
+  var cols = sh.getLastColumn();
+  var head = sh.getRange(1, 1, 1, cols).getValues()[0];
+  var vals = sh.getRange(start, 1, last - start + 1, cols).getValues();
+  return vals.map(function (r, i) {
+    var o = { _fila: start + i };
+    head.forEach(function (h, j) { o[h] = r[j]; });
+    return o;
+  });
+}
+function buscarFila_(sh, id) {
+  var last = sh.getLastRow();
+  if (last < 2) return 0;
+  var ids = sh.getRange(2, 1, last - 1, 1).getValues();
+  for (var i = ids.length - 1; i >= 0; i--) if (String(ids[i][0]) === String(id)) return i + 2;
+  return 0;
+}
+function setCol_(sh, fila, nombreCol, valor) {
+  var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+  var c = head.indexOf(nombreCol);
+  if (c >= 0) sh.getRange(fila, c + 1).setValue(valor);
+}
+
+/* =================== Hoja de control (tus restaurantes) =================== */
+
+var COLS_REST = ['id', 'nombre', 'hojaId', 'pinAdmin', 'pinPersonal', 'activo', 'creado'];
+
+function hojaControl_() {
+  var id = props_().getProperty('CONTROL_ID');
+  if (id) {
+    try { return SpreadsheetApp.openById(id); } catch (e) { /* se borró: crear otra */ }
+  }
+  return conLock_(function () {
+    var id2 = props_().getProperty('CONTROL_ID');
+    if (id2) { try { return SpreadsheetApp.openById(id2); } catch (e) {} }
+    var ss = SpreadsheetApp.create('MesaQR · Control (no borrar)');
+    var sh = ss.getSheets()[0];
+    sh.setName('Restaurantes');
+    sh.getRange(1, 1, 1, COLS_REST.length).setValues([COLS_REST]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+    props_().setProperty('CONTROL_ID', ss.getId());
+    return ss;
+  });
+}
+
+function restaurantes_() {
+  return filas_(hojaControl_().getSheetByName('Restaurantes'));
+}
+
+function restaurante_(rid) {
+  var c = CacheService.getScriptCache();
+  var k = 'rest_' + rid;
+  var hit = c.get(k);
+  if (hit) return JSON.parse(hit);
+  var r = restaurantes_().filter(function (x) { return String(x.id) === String(rid); })[0];
+  if (!r) throw new Error('Este enlace no corresponde a ningún restaurante.');
+  var o = { id: String(r.id), nombre: String(r.nombre), hojaId: String(r.hojaId),
+    pinAdmin: String(r.pinAdmin), pinPersonal: String(r.pinPersonal), activo: r.activo === true || r.activo === 'TRUE' || r.activo === 'SI' };
+  c.put(k, JSON.stringify(o), 300);
+  return o;
+}
+function olvidarRest_(rid) { CacheService.getScriptCache().remove('rest_' + rid); }
+
+function ss_(rid) {
+  var r = restaurante_(rid);
+  if (!r.activo) throw new Error('Este restaurante está desactivado. Contacta a MesaQR.');
+  return SpreadsheetApp.openById(r.hojaId);
+}
+
+/* Contador de cambios para que cocina y meseros sólo descarguen si hay algo nuevo */
+function marcarCambio_(rid) { CacheService.getScriptCache().put('ver_' + rid, String(Date.now()), 21600); }
+function versionDe_(rid) {
+  var c = CacheService.getScriptCache(), v = c.get('ver_' + rid);
+  if (!v) { v = String(Date.now()); c.put('ver_' + rid, v, 21600); }
+  return v;
+}
+
+/* ===================== Crear la hoja de un restaurante ===================== */
+
+var COLS = {
+  Menu: ['id', 'categoria', 'nombre', 'descripcion', 'precio', 'disponible', 'foto', 'orden'],
+  Mesas: ['id', 'nombre', 'activa'],
+  Pedidos: ['id', 'numero', 'dia', 'fecha', 'mesaId', 'mesa', 'cliente', 'notas', 'productos', 'total', 'estado', 'cobrado'],
+  Llamadas: ['id', 'fecha', 'mesaId', 'mesa', 'tipo', 'estado']
+};
+
+var MENU_EJEMPLO = [
+  ['Pupusas', 'Pupusa revuelta', 'Chicharrón, frijol y queso', 0.75],
+  ['Pupusas', 'Pupusa de queso con loroco', 'Queso fresco con loroco', 0.80],
+  ['Pupusas', 'Pupusa de frijol con queso', 'Frijol molido y queso', 0.70],
+  ['Platos', 'Yuca frita con chicharrón', 'Con curtido y salsa', 2.50],
+  ['Platos', 'Desayuno típico', 'Huevos, frijoles, plátano, queso y crema', 3.50],
+  ['Bebidas', 'Horchata', 'Vaso de 16 oz', 1.00],
+  ['Bebidas', 'Café de olla', 'Taza', 0.90],
+  ['Bebidas', 'Gaseosa', 'Lata 355 ml', 1.00],
+  ['Postres', 'Quesadilla salvadoreña', 'Porción', 1.25]
+];
+
+function carpeta_() {
+  var id = props_().getProperty('CARPETA_ID');
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) {} }
+  var f = DriveApp.createFolder('MesaQR · Restaurantes');
+  props_().setProperty('CARPETA_ID', f.getId());
+  try { DriveApp.getFileById(hojaControl_().getId()).moveTo(f); } catch (e) {}
+  return f;
+}
+
+function crearHojaRestaurante_(nombre, mesas) {
+  var ss = SpreadsheetApp.create('MesaQR · ' + nombre);
+  var primera = ss.getSheets()[0];
+  Object.keys(COLS).forEach(function (n, i) {
+    var sh = i === 0 ? primera : ss.insertSheet();
+    sh.setName(n);
+    sh.getRange(1, 1, 1, COLS[n].length).setValues([COLS[n]]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  });
+  var menu = MENU_EJEMPLO.map(function (m, i) { return [uid_(), m[0], m[1], m[2], m[3], true, '', i + 1]; });
+  ss.getSheetByName('Menu').getRange(2, 1, menu.length, menu[0].length).setValues(menu);
+  var nm = Math.max(1, Math.min(100, mesas || 6)), filasMesas = [];
+  for (var i = 1; i <= nm; i++) filasMesas.push([uid_(), 'Mesa ' + i, true]);
+  ss.getSheetByName('Mesas').getRange(2, 1, filasMesas.length, 3).setValues(filasMesas);
+  ss.getSheetByName('Pedidos').getRange('D:D').setNumberFormat('0');
+  ss.getSheetByName('Llamadas').getRange('B:B').setNumberFormat('0');
+  try { DriveApp.getFileById(ss.getId()).moveTo(carpeta_()); } catch (e) {}
+  return ss.getId();
+}
+
+/* ============================ Seguridad ============================ */
+
+function esDueno_(d) {
+  var h = props_().getProperty('CLAVE_DUENO');
+  return !!h && !!d.clave && hash_(String(d.clave)) === h;
+}
+function exigirDueno_(d) { if (!esDueno_(d)) throw new Error('Clave de dueño incorrecta.'); }
+
+/** Devuelve 'admin', 'personal' o lanza error */
+function rol_(d) {
+  var r = restaurante_(d.r);
+  var pin = String(d.pin || '');
+  if (pin && pin === r.pinAdmin) return 'admin';
+  if (pin && pin === r.pinPersonal) return 'personal';
+  throw new Error('PIN incorrecto.');
+}
+function exigirAdmin_(d) { if (rol_(d) !== 'admin') throw new Error('Sólo el administrador puede hacer esto.'); }
+
+/* ============================ Acciones ============================ */
+
+var ACCIONES = {
+
+  /* ---------- Panel del dueño de MesaQR (tú) ---------- */
+  estadoDueno: function (d) {
+    return { tieneClave: !!props_().getProperty('CLAVE_DUENO') };
+  },
+  crearClave: function (d) {
+    return conLock_(function () {
+      if (props_().getProperty('CLAVE_DUENO')) throw new Error('La clave ya existe.');
+      var c = String(d.clave || '');
+      if (c.length < 6) throw new Error('Usa al menos 6 caracteres.');
+      props_().setProperty('CLAVE_DUENO', hash_(c));
+      hojaControl_();
+      return true;
+    });
+  },
+  listarRestaurantes: function (d) {
+    exigirDueno_(d);
+    var ctrl = hojaControl_();
+    return {
+      control: ctrl.getUrl(),
+      lista: restaurantes_().map(function (r) {
+        return { id: String(r.id), nombre: String(r.nombre), pinAdmin: String(r.pinAdmin), pinPersonal: String(r.pinPersonal),
+          activo: r.activo === true || r.activo === 'TRUE', hoja: 'https://docs.google.com/spreadsheets/d/' + r.hojaId + '/edit',
+          creado: r.creado ? Utilities.formatDate(new Date(r.creado), TZ, 'dd/MM/yyyy') : '' };
+      })
+    };
+  },
+  crearRestaurante: function (d) {
+    exigirDueno_(d);
+    var nombre = txt_(d.nombre, 80);
+    if (!nombre) throw new Error('Escribe el nombre del restaurante.');
+    var hojaId = crearHojaRestaurante_(nombre, num_(d.mesas));
+    var id = uid_().slice(0, 8);
+    var fila = [id, nombre, hojaId, pin_(), pin_(), true, new Date()];
+    conLock_(function () { hojaControl_().getSheetByName('Restaurantes').appendRow(fila); });
+    return { id: id };
+  },
+  editarRestaurante: function (d) {
+    exigirDueno_(d);
+    var sh = hojaControl_().getSheetByName('Restaurantes');
+    var f = buscarFila_(sh, d.id);
+    if (!f) throw new Error('No encontrado');
+    if (d.nombre != null) setCol_(sh, f, 'nombre', txt_(d.nombre, 80));
+    if (d.activo != null) setCol_(sh, f, 'activo', !!d.activo);
+    if (d.nuevosPins) { setCol_(sh, f, 'pinAdmin', pin_()); setCol_(sh, f, 'pinPersonal', pin_()); }
+    olvidarRest_(d.id);
+    return true;
+  },
+
+  /* ---------- Cliente en la mesa (sin PIN) ---------- */
+  menuMesa: function (d) {
+    var r = restaurante_(d.r);
+    var ss = ss_(d.r);
+    var mesa = filas_(ss.getSheetByName('Mesas')).filter(function (m) { return String(m.id) === String(d.mesa); })[0];
+    if (!mesa || mesa.activa === false) throw new Error('Este QR ya no es válido. Pide ayuda al mesero.');
+    var menu = leerMenu_(ss).filter(function (m) { return m.disponible; });
+    return { restaurante: r.nombre, mesa: String(mesa.nombre), menu: menu, pedidos: pedidosMesa_(ss, d.mesa) };
+  },
+  misPedidos: function (d) {
+    return pedidosMesa_(ss_(d.r), d.mesa);
+  },
+  pedir: function (d) {
+    var ss = ss_(d.r);
+    var mesa = filas_(ss.getSheetByName('Mesas')).filter(function (m) { return String(m.id) === String(d.mesa); })[0];
+    if (!mesa || mesa.activa === false) throw new Error('Mesa no válida.');
+    var menu = {};
+    leerMenu_(ss).forEach(function (m) { if (m.disponible) menu[m.id] = m; });
+    var items = [], total = 0;
+    (d.items || []).slice(0, 40).forEach(function (it) {
+      var m = menu[it.id], q = Math.floor(num_(it.qty));
+      if (!m || q < 1) return;
+      q = Math.min(q, 50);
+      items.push({ n: m.nombre, q: q, p: m.precio, nota: String(it.nota || '').slice(0, 120) });
+      total += m.precio * q;
+    });
+    if (!items.length) throw new Error('Tu pedido está vacío o algún producto ya no está disponible.');
+    total = Math.round(total * 100) / 100;
+    var sh = ss.getSheetByName('Pedidos');
+    var res = conLock_(function () {
+      var dia = hoy_();
+      var numero = filas_(sh, 400).reduce(function (mx, o) { return String(o.dia) === dia ? Math.max(mx, num_(o.numero)) : mx; }, 0) + 1;
+      var id = uid_();
+      sh.appendRow([id, numero, "'" + dia, Date.now(), String(mesa.id), String(mesa.nombre), txt_(d.cliente, 60), txt_(d.notas, 300),
+        JSON.stringify(items), total, 'nuevo', false]);
+      return { id: id, numero: numero, total: total };
+    });
+    marcarCambio_(d.r);
+    return res;
+  },
+  llamar: function (d) {
+    if (!TIPOS_LLAMADA[d.tipo]) throw new Error('Tipo no válido');
+    var ss = ss_(d.r);
+    var mesa = filas_(ss.getSheetByName('Mesas')).filter(function (m) { return String(m.id) === String(d.mesa); })[0];
+    if (!mesa) throw new Error('Mesa no válida.');
+    var sh = ss.getSheetByName('Llamadas');
+    conLock_(function () {
+      var ya = filas_(sh, 100).some(function (c) { return String(c.mesaId) === String(mesa.id) && c.tipo === d.tipo && c.estado === 'pendiente'; });
+      if (!ya) sh.appendRow([uid_(), Date.now(), String(mesa.id), String(mesa.nombre), d.tipo, 'pendiente']);
+    });
+    marcarCambio_(d.r);
+    return true;
+  },
+
+  /* ---------- Personal: cocina y meseros (PIN) ---------- */
+  entrar: function (d) {
+    var r = restaurante_(d.r);
+    return { rol: rol_(d), restaurante: r.nombre };
+  },
+  tablero: function (d) {
+    rol_(d);
+    var v = versionDe_(d.r);
+    if (d.version && d.version === v) return { igual: true, version: v };
+    var ss = ss_(d.r);
+    var pedidos = filas_(ss.getSheetByName('Pedidos'), 400).map(pedidoObj_)
+      .filter(function (o) { return o.estado !== 'entregado' || !o.cobrado; });
+    var llamadas = filas_(ss.getSheetByName('Llamadas'), 150)
+      .filter(function (c) { return c.estado === 'pendiente'; })
+      .map(function (c) { return { id: String(c.id), t: num_(c.fecha), mesa: String(c.mesa), tipo: String(c.tipo) }; });
+    return { version: v, pedidos: pedidos, llamadas: llamadas };
+  },
+  mover: function (d) {
+    rol_(d);
+    if (ESTADOS.indexOf(d.estado) < 0) throw new Error('Estado no válido');
+    var sh = ss_(d.r).getSheetByName('Pedidos');
+    var f = buscarFila_(sh, d.id);
+    if (!f) throw new Error('Pedido no encontrado');
+    setCol_(sh, f, 'estado', d.estado);
+    marcarCambio_(d.r);
+    return true;
+  },
+  atender: function (d) {
+    rol_(d);
+    var sh = ss_(d.r).getSheetByName('Llamadas');
+    var f = buscarFila_(sh, d.id);
+    if (f) setCol_(sh, f, 'estado', 'atendida');
+    marcarCambio_(d.r);
+    return true;
+  },
+  cobrar: function (d) {
+    rol_(d);
+    var sh = ss_(d.r).getSheetByName('Pedidos');
+    conLock_(function () {
+      filas_(sh, 400).forEach(function (o) {
+        if (String(o.mesa) === String(d.mesa) && o.cobrado !== true) {
+          setCol_(sh, o._fila, 'cobrado', true);
+          if (o.estado !== 'entregado') setCol_(sh, o._fila, 'estado', 'entregado');
+        }
+      });
+    });
+    marcarCambio_(d.r);
+    return true;
+  },
+
+  /* ---------- Administrador del restaurante (PIN admin) ---------- */
+  dashboard: function (d) {
+    exigirAdmin_(d);
+    var dias = Math.max(1, Math.min(366, num_(d.dias) || 1));
+    var desde = new Date(); desde.setHours(0, 0, 0, 0); desde = desde.getTime() - (dias - 1) * 86400000;
+    var ss = ss_(d.r);
+    var lista = filas_(ss.getSheetByName('Pedidos')).map(pedidoObj_).filter(function (o) { return o.t >= desde; });
+    return { pedidos: lista };
+  },
+  menuAdmin: function (d) {
+    exigirAdmin_(d);
+    var ss = ss_(d.r);
+    return { menu: leerMenu_(ss), mesas: filas_(ss.getSheetByName('Mesas')).map(function (m) {
+      return { id: String(m.id), nombre: String(m.nombre), activa: m.activa !== false && m.activa !== 'FALSE' }; }),
+      hoja: ss.getUrl(), pinPersonal: restaurante_(d.r).pinPersonal };
+  },
+  guardarProducto: function (d) {
+    exigirAdmin_(d);
+    var p = d.producto || {};
+    var nombre = txt_(p.nombre, 80);
+    if (!nombre) throw new Error('El producto necesita un nombre.');
+    var fila = [p.id || uid_(), txt_(p.categoria, 40) || 'General', nombre, txt_(p.descripcion, 160), Math.max(0, Math.round(num_(p.precio) * 100) / 100),
+      p.disponible !== false, txt_(p.foto, 500), num_(p.orden)];
+    var sh = ss_(d.r).getSheetByName('Menu');
+    conLock_(function () {
+      var f = p.id ? buscarFila_(sh, p.id) : 0;
+      if (f) sh.getRange(f, 1, 1, fila.length).setValues([fila]);
+      else { if (!fila[7]) fila[7] = sh.getLastRow(); sh.appendRow(fila); }
+    });
+    return true;
+  },
+  borrarProducto: function (d) {
+    exigirAdmin_(d);
+    var sh = ss_(d.r).getSheetByName('Menu');
+    conLock_(function () { var f = buscarFila_(sh, d.id); if (f) sh.deleteRow(f); });
+    return true;
+  },
+  guardarMesa: function (d) {
+    exigirAdmin_(d);
+    var sh = ss_(d.r).getSheetByName('Mesas');
+    var nombre = txt_(d.nombre, 40);
+    if (!nombre) throw new Error('Escribe el nombre de la mesa.');
+    conLock_(function () {
+      var f = d.id ? buscarFila_(sh, d.id) : 0;
+      if (f) sh.getRange(f, 2, 1, 2).setValues([[nombre, d.activa !== false]]);
+      else sh.appendRow([uid_(), nombre, true]);
+    });
+    return true;
+  },
+  nuevoQrMesa: function (d) {
+    exigirAdmin_(d);
+    var sh = ss_(d.r).getSheetByName('Mesas');
+    conLock_(function () { var f = buscarFila_(sh, d.id); if (f) sh.getRange(f, 1).setValue(uid_()); });
+    return true;
+  }
+};
+
+function leerMenu_(ss) {
+  return filas_(ss.getSheetByName('Menu')).filter(function (m) { return String(m.nombre).trim(); }).map(function (m) {
+    return { id: String(m.id), categoria: String(m.categoria || 'General'), nombre: String(m.nombre), descripcion: String(m.descripcion || ''),
+      precio: num_(m.precio), disponible: m.disponible !== false && String(m.disponible).toUpperCase() !== 'FALSE' && String(m.disponible).toUpperCase() !== 'NO',
+      foto: String(m.foto || ''), orden: num_(m.orden) };
+  }).sort(function (a, b) { return a.orden - b.orden; });
+}
+
+function pedidoObj_(o) {
+  var items = [];
+  try { items = JSON.parse(o.productos); } catch (e) {}
+  return { id: String(o.id), numero: num_(o.numero), dia: String(o.dia), t: num_(o.fecha), mesa: String(o.mesa), mesaId: String(o.mesaId),
+    cliente: String(o.cliente || ''), notas: String(o.notas || ''), items: items, total: num_(o.total), estado: String(o.estado),
+    cobrado: o.cobrado === true || o.cobrado === 'TRUE' };
+}
+
+function pedidosMesa_(ss, mesaId) {
+  var limite = Date.now() - 12 * 3600000;
+  return filas_(ss.getSheetByName('Pedidos'), 200).map(pedidoObj_)
+    .filter(function (o) { return o.mesaId === String(mesaId) && !o.cobrado && o.t > limite; })
+    .map(function (o) { return { numero: o.numero, estado: o.estado, total: o.total, items: o.items }; })
+    .reverse();
+}

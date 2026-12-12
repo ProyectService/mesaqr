@@ -1,0 +1,459 @@
+/***********************************************************************
+ *  MesaQR · Pedidos por QR para restaurantes (versión Google Apps Script)
+ *  Pega TODO este archivo en un proyecto nuevo de script.google.com,
+ *  guarda e implementa como "Aplicación web". No hay que tocar nada más.
+ ***********************************************************************/
+
+var VERSION_MESAQR = '1.0';
+
+/* ====================== Entrada de la aplicación web ====================== */
+
+function doGet(e) {
+  var p = (e && e.parameter) || {};
+  var boot = {
+    url: ScriptApp.getService().getUrl(),
+    r: String(p.r || ''),
+    mesa: String(p.mesa || ''),
+    p: String(p.p || '')
+  };
+  var bootTxt = JSON.stringify(boot).replace(/</g, '\\u003c');
+  var html = HTML_APP.replace('"__BOOT__"', function () { return bootTxt; });
+  return HtmlService.createHtmlOutput(html)
+    .setTitle('MesaQR')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover')
+    .addMetaTag('google', 'notranslate')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+/** Único punto de entrada para el navegador (google.script.run.api). */
+function api(accion, d) {
+  d = d || {};
+  try {
+    var f = ACCIONES[accion];
+    if (!f) throw new Error('Acción desconocida');
+    return { ok: true, data: f(d) };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) };
+  }
+}
+
+/** Opcional: ejecútalo desde el editor para autorizar y crear la hoja de control. */
+function instalar() {
+  hojaControl_();
+  Logger.log('Listo. Ahora implementa como Aplicación web.');
+}
+
+/* ============================ Utilidades ============================ */
+
+var TZ = 'America/El_Salvador';
+var ESTADOS = ['nuevo', 'preparando', 'listo', 'entregado'];
+var TIPOS_LLAMADA = { mesero: 1, cuenta: 1, tomar_pedido: 1 };
+
+function props_() { return PropertiesService.getScriptProperties(); }
+function uid_() { return Utilities.getUuid().replace(/-/g, '').slice(0, 12); }
+function hoy_() { return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd'); }
+function txt_(v, max) {
+  var s = String(v == null ? '' : v).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, max || 200);
+  if (/^[=+\-@]/.test(s)) s = "'" + s; // evita fórmulas en la hoja
+  return s;
+}
+function num_(v) { var n = Number(v); return isFinite(n) ? n : 0; }
+function pin_() { return String(Math.floor(1000 + Math.random() * 9000)); }
+function hash_(s) {
+  var b = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, 'mesaqr:' + s);
+  return b.map(function (x) { return ('0' + (x & 255).toString(16)).slice(-2); }).join('');
+}
+function conLock_(fn) {
+  var l = LockService.getScriptLock();
+  l.waitLock(20000);
+  try { return fn(); } finally { l.releaseLock(); }
+}
+
+/* Lee una hoja como lista de objetos usando la fila 1 como encabezados. */
+function filas_(sh, desde) {
+  var last = sh.getLastRow();
+  if (last < 2) return [];
+  var start = Math.max(2, desde ? last - desde + 1 : 2);
+  var cols = sh.getLastColumn();
+  var head = sh.getRange(1, 1, 1, cols).getValues()[0];
+  var vals = sh.getRange(start, 1, last - start + 1, cols).getValues();
+  return vals.map(function (r, i) {
+    var o = { _fila: start + i };
+    head.forEach(function (h, j) { o[h] = r[j]; });
+    return o;
+  });
+}
+function buscarFila_(sh, id) {
+  var last = sh.getLastRow();
+  if (last < 2) return 0;
+  var ids = sh.getRange(2, 1, last - 1, 1).getValues();
+  for (var i = ids.length - 1; i >= 0; i--) if (String(ids[i][0]) === String(id)) return i + 2;
+  return 0;
+}
+function setCol_(sh, fila, nombreCol, valor) {
+  var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+  var c = head.indexOf(nombreCol);
+  if (c >= 0) sh.getRange(fila, c + 1).setValue(valor);
+}
+
+/* =================== Hoja de control (tus restaurantes) =================== */
+
+var COLS_REST = ['id', 'nombre', 'hojaId', 'pinAdmin', 'pinPersonal', 'activo', 'creado'];
+
+function hojaControl_() {
+  var id = props_().getProperty('CONTROL_ID');
+  if (id) {
+    try { return SpreadsheetApp.openById(id); } catch (e) { /* se borró: crear otra */ }
+  }
+  return conLock_(function () {
+    var id2 = props_().getProperty('CONTROL_ID');
+    if (id2) { try { return SpreadsheetApp.openById(id2); } catch (e) {} }
+    var ss = SpreadsheetApp.create('MesaQR · Control (no borrar)');
+    var sh = ss.getSheets()[0];
+    sh.setName('Restaurantes');
+    sh.getRange(1, 1, 1, COLS_REST.length).setValues([COLS_REST]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+    props_().setProperty('CONTROL_ID', ss.getId());
+    return ss;
+  });
+}
+
+function restaurantes_() {
+  return filas_(hojaControl_().getSheetByName('Restaurantes'));
+}
+
+function restaurante_(rid) {
+  var c = CacheService.getScriptCache();
+  var k = 'rest_' + rid;
+  var hit = c.get(k);
+  if (hit) return JSON.parse(hit);
+  var r = restaurantes_().filter(function (x) { return String(x.id) === String(rid); })[0];
+  if (!r) throw new Error('Este enlace no corresponde a ningún restaurante.');
+  var o = { id: String(r.id), nombre: String(r.nombre), hojaId: String(r.hojaId),
+    pinAdmin: String(r.pinAdmin), pinPersonal: String(r.pinPersonal), activo: r.activo === true || r.activo === 'TRUE' || r.activo === 'SI' };
+  c.put(k, JSON.stringify(o), 300);
+  return o;
+}
+function olvidarRest_(rid) { CacheService.getScriptCache().remove('rest_' + rid); }
+
+function ss_(rid) {
+  var r = restaurante_(rid);
+  if (!r.activo) throw new Error('Este restaurante está desactivado. Contacta a MesaQR.');
+  return SpreadsheetApp.openById(r.hojaId);
+}
+
+/* Contador de cambios para que cocina y meseros sólo descarguen si hay algo nuevo */
+function marcarCambio_(rid) { CacheService.getScriptCache().put('ver_' + rid, String(Date.now()), 21600); }
+function versionDe_(rid) {
+  var c = CacheService.getScriptCache(), v = c.get('ver_' + rid);
+  if (!v) { v = String(Date.now()); c.put('ver_' + rid, v, 21600); }
+  return v;
+}
+
+/* ===================== Crear la hoja de un restaurante ===================== */
+
+var COLS = {
+  Menu: ['id', 'categoria', 'nombre', 'descripcion', 'precio', 'disponible', 'foto', 'orden'],
+  Mesas: ['id', 'nombre', 'activa'],
+  Pedidos: ['id', 'numero', 'dia', 'fecha', 'mesaId', 'mesa', 'cliente', 'notas', 'productos', 'total', 'estado', 'cobrado'],
+  Llamadas: ['id', 'fecha', 'mesaId', 'mesa', 'tipo', 'estado']
+};
+
+var MENU_EJEMPLO = [
+  ['Pupusas', 'Pupusa revuelta', 'Chicharrón, frijol y queso', 0.75],
+  ['Pupusas', 'Pupusa de queso con loroco', 'Queso fresco con loroco', 0.80],
+  ['Pupusas', 'Pupusa de frijol con queso', 'Frijol molido y queso', 0.70],
+  ['Platos', 'Yuca frita con chicharrón', 'Con curtido y salsa', 2.50],
+  ['Platos', 'Desayuno típico', 'Huevos, frijoles, plátano, queso y crema', 3.50],
+  ['Bebidas', 'Horchata', 'Vaso de 16 oz', 1.00],
+  ['Bebidas', 'Café de olla', 'Taza', 0.90],
+  ['Bebidas', 'Gaseosa', 'Lata 355 ml', 1.00],
+  ['Postres', 'Quesadilla salvadoreña', 'Porción', 1.25]
+];
+
+function carpeta_() {
+  var id = props_().getProperty('CARPETA_ID');
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) {} }
+  var f = DriveApp.createFolder('MesaQR · Restaurantes');
+  props_().setProperty('CARPETA_ID', f.getId());
+  try { DriveApp.getFileById(hojaControl_().getId()).moveTo(f); } catch (e) {}
+  return f;
+}
+
+function crearHojaRestaurante_(nombre, mesas) {
+  var ss = SpreadsheetApp.create('MesaQR · ' + nombre);
+  var primera = ss.getSheets()[0];
+  Object.keys(COLS).forEach(function (n, i) {
+    var sh = i === 0 ? primera : ss.insertSheet();
+    sh.setName(n);
+    sh.getRange(1, 1, 1, COLS[n].length).setValues([COLS[n]]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  });
+  var menu = MENU_EJEMPLO.map(function (m, i) { return [uid_(), m[0], m[1], m[2], m[3], true, '', i + 1]; });
+  ss.getSheetByName('Menu').getRange(2, 1, menu.length, menu[0].length).setValues(menu);
+  var nm = Math.max(1, Math.min(100, mesas || 6)), filasMesas = [];
+  for (var i = 1; i <= nm; i++) filasMesas.push([uid_(), 'Mesa ' + i, true]);
+  ss.getSheetByName('Mesas').getRange(2, 1, filasMesas.length, 3).setValues(filasMesas);
+  ss.getSheetByName('Pedidos').getRange('D:D').setNumberFormat('0');
+  ss.getSheetByName('Llamadas').getRange('B:B').setNumberFormat('0');
+  try { DriveApp.getFileById(ss.getId()).moveTo(carpeta_()); } catch (e) {}
+  return ss.getId();
+}
+
+/* ============================ Seguridad ============================ */
+
+function esDueno_(d) {
+  var h = props_().getProperty('CLAVE_DUENO');
+  return !!h && !!d.clave && hash_(String(d.clave)) === h;
+}
+function exigirDueno_(d) { if (!esDueno_(d)) throw new Error('Clave de dueño incorrecta.'); }
+
+/** Devuelve 'admin', 'personal' o lanza error */
+function rol_(d) {
+  var r = restaurante_(d.r);
+  var pin = String(d.pin || '');
+  if (pin && pin === r.pinAdmin) return 'admin';
+  if (pin && pin === r.pinPersonal) return 'personal';
+  throw new Error('PIN incorrecto.');
+}
+function exigirAdmin_(d) { if (rol_(d) !== 'admin') throw new Error('Sólo el administrador puede hacer esto.'); }
+
+/* ============================ Acciones ============================ */
+
+var ACCIONES = {
+
+  /* ---------- Panel del dueño de MesaQR (tú) ---------- */
+  estadoDueno: function (d) {
+    return { tieneClave: !!props_().getProperty('CLAVE_DUENO') };
+  },
+  crearClave: function (d) {
+    return conLock_(function () {
+      if (props_().getProperty('CLAVE_DUENO')) throw new Error('La clave ya existe.');
+      var c = String(d.clave || '');
+      if (c.length < 6) throw new Error('Usa al menos 6 caracteres.');
+      props_().setProperty('CLAVE_DUENO', hash_(c));
+      hojaControl_();
+      return true;
+    });
+  },
+  listarRestaurantes: function (d) {
+    exigirDueno_(d);
+    var ctrl = hojaControl_();
+    return {
+      control: ctrl.getUrl(),
+      lista: restaurantes_().map(function (r) {
+        return { id: String(r.id), nombre: String(r.nombre), pinAdmin: String(r.pinAdmin), pinPersonal: String(r.pinPersonal),
+          activo: r.activo === true || r.activo === 'TRUE', hoja: 'https://docs.google.com/spreadsheets/d/' + r.hojaId + '/edit',
+          creado: r.creado ? Utilities.formatDate(new Date(r.creado), TZ, 'dd/MM/yyyy') : '' };
+      })
+    };
+  },
+  crearRestaurante: function (d) {
+    exigirDueno_(d);
+    var nombre = txt_(d.nombre, 80);
+    if (!nombre) throw new Error('Escribe el nombre del restaurante.');
+    var hojaId = crearHojaRestaurante_(nombre, num_(d.mesas));
+    var id = uid_().slice(0, 8);
+    var fila = [id, nombre, hojaId, pin_(), pin_(), true, new Date()];
+    conLock_(function () { hojaControl_().getSheetByName('Restaurantes').appendRow(fila); });
+    return { id: id };
+  },
+  editarRestaurante: function (d) {
+    exigirDueno_(d);
+    var sh = hojaControl_().getSheetByName('Restaurantes');
+    var f = buscarFila_(sh, d.id);
+    if (!f) throw new Error('No encontrado');
+    if (d.nombre != null) setCol_(sh, f, 'nombre', txt_(d.nombre, 80));
+    if (d.activo != null) setCol_(sh, f, 'activo', !!d.activo);
+    if (d.nuevosPins) { setCol_(sh, f, 'pinAdmin', pin_()); setCol_(sh, f, 'pinPersonal', pin_()); }
+    olvidarRest_(d.id);
+    return true;
+  },
+
+  /* ---------- Cliente en la mesa (sin PIN) ---------- */
+  menuMesa: function (d) {
+    var r = restaurante_(d.r);
+    var ss = ss_(d.r);
+    var mesa = filas_(ss.getSheetByName('Mesas')).filter(function (m) { return String(m.id) === String(d.mesa); })[0];
+    if (!mesa || mesa.activa === false) throw new Error('Este QR ya no es válido. Pide ayuda al mesero.');
+    var menu = leerMenu_(ss).filter(function (m) { return m.disponible; });
+    return { restaurante: r.nombre, mesa: String(mesa.nombre), menu: menu, pedidos: pedidosMesa_(ss, d.mesa) };
+  },
+  misPedidos: function (d) {
+    return pedidosMesa_(ss_(d.r), d.mesa);
+  },
+  pedir: function (d) {
+    var ss = ss_(d.r);
+    var mesa = filas_(ss.getSheetByName('Mesas')).filter(function (m) { return String(m.id) === String(d.mesa); })[0];
+    if (!mesa || mesa.activa === false) throw new Error('Mesa no válida.');
+    var menu = {};
+    leerMenu_(ss).forEach(function (m) { if (m.disponible) menu[m.id] = m; });
+    var items = [], total = 0;
+    (d.items || []).slice(0, 40).forEach(function (it) {
+      var m = menu[it.id], q = Math.floor(num_(it.qty));
+      if (!m || q < 1) return;
+      q = Math.min(q, 50);
+      items.push({ n: m.nombre, q: q, p: m.precio, nota: String(it.nota || '').slice(0, 120) });
+      total += m.precio * q;
+    });
+    if (!items.length) throw new Error('Tu pedido está vacío o algún producto ya no está disponible.');
+    total = Math.round(total * 100) / 100;
+    var sh = ss.getSheetByName('Pedidos');
+    var res = conLock_(function () {
+      var dia = hoy_();
+      var numero = filas_(sh, 400).reduce(function (mx, o) { return String(o.dia) === dia ? Math.max(mx, num_(o.numero)) : mx; }, 0) + 1;
+      var id = uid_();
+      sh.appendRow([id, numero, "'" + dia, Date.now(), String(mesa.id), String(mesa.nombre), txt_(d.cliente, 60), txt_(d.notas, 300),
+        JSON.stringify(items), total, 'nuevo', false]);
+      return { id: id, numero: numero, total: total };
+    });
+    marcarCambio_(d.r);
+    return res;
+  },
+  llamar: function (d) {
+    if (!TIPOS_LLAMADA[d.tipo]) throw new Error('Tipo no válido');
+    var ss = ss_(d.r);
+    var mesa = filas_(ss.getSheetByName('Mesas')).filter(function (m) { return String(m.id) === String(d.mesa); })[0];
+    if (!mesa) throw new Error('Mesa no válida.');
+    var sh = ss.getSheetByName('Llamadas');
+    conLock_(function () {
+      var ya = filas_(sh, 100).some(function (c) { return String(c.mesaId) === String(mesa.id) && c.tipo === d.tipo && c.estado === 'pendiente'; });
+      if (!ya) sh.appendRow([uid_(), Date.now(), String(mesa.id), String(mesa.nombre), d.tipo, 'pendiente']);
+    });
+    marcarCambio_(d.r);
+    return true;
+  },
+
+  /* ---------- Personal: cocina y meseros (PIN) ---------- */
+  entrar: function (d) {
+    var r = restaurante_(d.r);
+    return { rol: rol_(d), restaurante: r.nombre };
+  },
+  tablero: function (d) {
+    rol_(d);
+    var v = versionDe_(d.r);
+    if (d.version && d.version === v) return { igual: true, version: v };
+    var ss = ss_(d.r);
+    var pedidos = filas_(ss.getSheetByName('Pedidos'), 400).map(pedidoObj_)
+      .filter(function (o) { return o.estado !== 'entregado' || !o.cobrado; });
+    var llamadas = filas_(ss.getSheetByName('Llamadas'), 150)
+      .filter(function (c) { return c.estado === 'pendiente'; })
+      .map(function (c) { return { id: String(c.id), t: num_(c.fecha), mesa: String(c.mesa), tipo: String(c.tipo) }; });
+    return { version: v, pedidos: pedidos, llamadas: llamadas };
+  },
+  mover: function (d) {
+    rol_(d);
+    if (ESTADOS.indexOf(d.estado) < 0) throw new Error('Estado no válido');
+    var sh = ss_(d.r).getSheetByName('Pedidos');
+    var f = buscarFila_(sh, d.id);
+    if (!f) throw new Error('Pedido no encontrado');
+    setCol_(sh, f, 'estado', d.estado);
+    marcarCambio_(d.r);
+    return true;
+  },
+  atender: function (d) {
+    rol_(d);
+    var sh = ss_(d.r).getSheetByName('Llamadas');
+    var f = buscarFila_(sh, d.id);
+    if (f) setCol_(sh, f, 'estado', 'atendida');
+    marcarCambio_(d.r);
+    return true;
+  },
+  cobrar: function (d) {
+    rol_(d);
+    var sh = ss_(d.r).getSheetByName('Pedidos');
+    conLock_(function () {
+      filas_(sh, 400).forEach(function (o) {
+        if (String(o.mesa) === String(d.mesa) && o.cobrado !== true) {
+          setCol_(sh, o._fila, 'cobrado', true);
+          if (o.estado !== 'entregado') setCol_(sh, o._fila, 'estado', 'entregado');
+        }
+      });
+    });
+    marcarCambio_(d.r);
+    return true;
+  },
+
+  /* ---------- Administrador del restaurante (PIN admin) ---------- */
+  dashboard: function (d) {
+    exigirAdmin_(d);
+    var dias = Math.max(1, Math.min(366, num_(d.dias) || 1));
+    var desde = new Date(); desde.setHours(0, 0, 0, 0); desde = desde.getTime() - (dias - 1) * 86400000;
+    var ss = ss_(d.r);
+    var lista = filas_(ss.getSheetByName('Pedidos')).map(pedidoObj_).filter(function (o) { return o.t >= desde; });
+    return { pedidos: lista };
+  },
+  menuAdmin: function (d) {
+    exigirAdmin_(d);
+    var ss = ss_(d.r);
+    return { menu: leerMenu_(ss), mesas: filas_(ss.getSheetByName('Mesas')).map(function (m) {
+      return { id: String(m.id), nombre: String(m.nombre), activa: m.activa !== false && m.activa !== 'FALSE' }; }),
+      hoja: ss.getUrl(), pinPersonal: restaurante_(d.r).pinPersonal };
+  },
+  guardarProducto: function (d) {
+    exigirAdmin_(d);
+    var p = d.producto || {};
+    var nombre = txt_(p.nombre, 80);
+    if (!nombre) throw new Error('El producto necesita un nombre.');
+    var fila = [p.id || uid_(), txt_(p.categoria, 40) || 'General', nombre, txt_(p.descripcion, 160), Math.max(0, Math.round(num_(p.precio) * 100) / 100),
+      p.disponible !== false, txt_(p.foto, 500), num_(p.orden)];
+    var sh = ss_(d.r).getSheetByName('Menu');
+    conLock_(function () {
+      var f = p.id ? buscarFila_(sh, p.id) : 0;
+      if (f) sh.getRange(f, 1, 1, fila.length).setValues([fila]);
+      else { if (!fila[7]) fila[7] = sh.getLastRow(); sh.appendRow(fila); }
+    });
+    return true;
+  },
+  borrarProducto: function (d) {
+    exigirAdmin_(d);
+    var sh = ss_(d.r).getSheetByName('Menu');
+    conLock_(function () { var f = buscarFila_(sh, d.id); if (f) sh.deleteRow(f); });
+    return true;
+  },
+  guardarMesa: function (d) {
+    exigirAdmin_(d);
+    var sh = ss_(d.r).getSheetByName('Mesas');
+    var nombre = txt_(d.nombre, 40);
+    if (!nombre) throw new Error('Escribe el nombre de la mesa.');
+    conLock_(function () {
+      var f = d.id ? buscarFila_(sh, d.id) : 0;
+      if (f) sh.getRange(f, 2, 1, 2).setValues([[nombre, d.activa !== false]]);
+      else sh.appendRow([uid_(), nombre, true]);
+    });
+    return true;
+  },
+  nuevoQrMesa: function (d) {
+    exigirAdmin_(d);
+    var sh = ss_(d.r).getSheetByName('Mesas');
+    conLock_(function () { var f = buscarFila_(sh, d.id); if (f) sh.getRange(f, 1).setValue(uid_()); });
+    return true;
+  }
+};
+
+function leerMenu_(ss) {
+  return filas_(ss.getSheetByName('Menu')).filter(function (m) { return String(m.nombre).trim(); }).map(function (m) {
+    return { id: String(m.id), categoria: String(m.categoria || 'General'), nombre: String(m.nombre), descripcion: String(m.descripcion || ''),
+      precio: num_(m.precio), disponible: m.disponible !== false && String(m.disponible).toUpperCase() !== 'FALSE' && String(m.disponible).toUpperCase() !== 'NO',
+      foto: String(m.foto || ''), orden: num_(m.orden) };
+  }).sort(function (a, b) { return a.orden - b.orden; });
+}
+
+function pedidoObj_(o) {
+  var items = [];
+  try { items = JSON.parse(o.productos); } catch (e) {}
+  return { id: String(o.id), numero: num_(o.numero), dia: String(o.dia), t: num_(o.fecha), mesa: String(o.mesa), mesaId: String(o.mesaId),
+    cliente: String(o.cliente || ''), notas: String(o.notas || ''), items: items, total: num_(o.total), estado: String(o.estado),
+    cobrado: o.cobrado === true || o.cobrado === 'TRUE' };
+}
+
+function pedidosMesa_(ss, mesaId) {
+  var limite = Date.now() - 12 * 3600000;
+  return filas_(ss.getSheetByName('Pedidos'), 200).map(pedidoObj_)
+    .filter(function (o) { return o.mesaId === String(mesaId) && !o.cobrado && o.t > limite; })
+    .map(function (o) { return { numero: o.numero, estado: o.estado, total: o.total, items: o.items }; })
+    .reverse();
+}
+
+/* ===== Pantallas (no editar esta línea larga) ===== */
+var HTML_APP = "<!DOCTYPE html>\n<html lang=\"es\" translate=\"no\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"google\" content=\"notranslate\">\n<link href=\"https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;800&family=Inter:wght@400;500;600&display=swap\" rel=\"stylesheet\">\n<style>\n:root{color-scheme:light;--bg:#fffaf5;--card:#fff;--ink:#1c140f;--mute:#6f625a;--line:#efe2d6;--brand:#ea580c;--brand2:#c2410c;--soft:#ffedd5;--red:#fee2e2;--amber:#fef3c7;--green:#dcfce7}\n*{box-sizing:border-box;min-width:0}\nbody{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;overflow-x:clip}\nh1,h2,h3{font-family:\"Inter Tight\",Inter,sans-serif;line-height:1.15;margin:0}\na{color:var(--brand2)}\nbutton{font:inherit;cursor:pointer;border:0;border-radius:12px;min-height:44px;padding:0 16px;font-weight:600}\nbutton:disabled{opacity:.55;cursor:wait}\nbutton:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--brand);outline-offset:2px}\n.p{background:var(--brand);color:#fff}.s{background:var(--card);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line)}.d{background:var(--red);color:#991b1b}\ninput,textarea,select{font:inherit;font-size:16px;width:100%;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink)}\nlabel{display:block;font-size:14px;font-weight:600;margin:10px 0 4px}\nheader{position:sticky;top:0;z-index:5;background:var(--brand);color:#fff}\n.bar{max-width:1240px;margin:auto;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 16px}\n.logo{font:800 22px \"Inter Tight\",sans-serif;margin-right:auto}\nnav{display:flex;gap:4px;overflow-x:auto}\nnav button{flex:none;background:transparent;color:#fff;min-height:38px;padding:0 12px;border-radius:10px;white-space:nowrap;font-size:15px}\nnav button.on{background:#fff;color:var(--brand2)}\nmain{max-width:1240px;margin:auto;padding:16px}\n.narrow{max-width:700px;margin:auto}\n.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px}\n.grid{display:grid;gap:12px}\n.mute{color:var(--mute);font-size:14px}\n.tag{display:inline-block;padding:3px 10px;border-radius:99px;font-size:13px;font-weight:600;white-space:nowrap}\n.t-nuevo{background:var(--red)}.t-preparando{background:var(--amber)}.t-listo{background:var(--green)}.t-entregado{background:var(--line)}\n.cats{display:flex;gap:6px;overflow-x:auto;padding:4px 0 10px}\n.cats button{min-height:38px;border-radius:99px;white-space:nowrap}\n.item{display:flex;gap:12px;align-items:center}\n.pic{flex:none;width:64px;height:64px;border-radius:14px;background:var(--soft);display:grid;place-items:center;font:800 22px \"Inter Tight\";color:var(--brand2);overflow:hidden}\n.pic img{width:100%;height:100%;object-fit:cover}\n.qty{display:flex;align-items:center;gap:8px}.qty button{min-height:40px;width:40px;padding:0;border-radius:50%}\n.float{position:fixed;left:0;right:0;bottom:0;padding:12px 16px;z-index:6}\n.float button{width:100%;max-width:700px;display:flex;justify-content:space-between;align-items:center;margin:auto;min-height:56px;font-size:18px;box-shadow:0 8px 24px #0004}\n.sheet{position:fixed;inset:0;background:#0007;z-index:7;display:flex;align-items:flex-end}\n.sheet>div{background:var(--card);width:100%;max-width:700px;margin:auto auto 0;border-radius:24px 24px 0 0;padding:18px;max-height:90vh;overflow:auto}\n.toast{position:fixed;top:70px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:12px 18px;border-radius:14px;font-weight:600;z-index:9;max-width:92vw;text-align:center}\n.cols{display:grid;gap:12px;grid-template-columns:repeat(3,minmax(0,1fr))}\n.col{background:var(--soft);border-radius:18px;padding:12px}\n.col h2{font-size:18px;display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}\n.order{border-left:5px solid var(--brand)}\n.order li{font-size:17px}.order ul{padding-left:0;list-style:none;margin:8px 0}\n.note{color:#b91c1c;font-size:14px;margin-left:24px}\n.kpis{display:grid;gap:12px;grid-template-columns:repeat(4,minmax(0,1fr))}\n.kpis b{display:block;font:800 28px \"Inter Tight\"}\n.row{display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap}\n.hbar{display:grid;grid-template-columns:minmax(0,9em) minmax(0,1fr) auto;gap:8px;align-items:center;font-size:14px;margin:6px 0}\n.hbar i{display:block;height:14px;border-radius:7px;background:var(--brand)}\ntable{width:100%;border-collapse:collapse;font-size:14px}th{text-align:left;color:var(--mute);font-weight:500;padding:6px}td{padding:6px;border-top:1px solid var(--line);vertical-align:top}\n.qrs{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(220px,1fr))}\n.qr{background:#fff;border:1px solid var(--line);border-radius:18px;padding:14px;text-align:center;break-inside:avoid}\n.qr canvas{width:180px;height:180px}\n.copy{display:flex;gap:6px}.copy input{font-size:13px}\n.big{font-size:clamp(28px,5vw,40px)}\n.pin{letter-spacing:.4em;text-align:center;font-size:28px}\n.err{background:var(--red);color:#991b1b;border-radius:12px;padding:10px 12px;margin-top:10px}\n.center{text-align:center}\n@media(max-width:800px){.cols{grid-template-columns:minmax(0,1fr)}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}\n@media(max-width:600px){.stack thead{display:none}.stack tr{display:grid;padding-block:8px}.stack td{border:0;padding:2px 0}}\n@media print{header,.noprint{display:none!important}body{background:#fff}main{padding:0}.qr{border:2px solid #000}}\n</style>\n</head>\n<body>\n<header class=\"noprint\"><div class=\"bar\"><span class=\"logo\" id=\"logo\">MesaQR</span><nav id=\"nav\"></nav></div></header>\n<main id=\"app\"><p class=\"mute\">Cargando…</p></main>\n<div id=\"toast\" class=\"toast\" hidden></div>\n<script src=\"https://cdnjs.cloudflare.com/ajax/libs/qrious/4.0.2/qrious.min.js\"></script>\n<script>\n(function(){\nvar BOOT = \"__BOOT__\";\nvar $ = function(s){return document.querySelector(s)};\nvar esc = function(v){return String(v==null?\"\":v).replace(/[&<>\"']/g,function(c){return {\"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"&quot;\",\"'\":\"&#39;\"}[c]})};\nvar money = function(n){return \"$\"+Number(n||0).toFixed(2)};\nvar ago = function(t){var m=Math.floor((Date.now()-t)/60000);return m<1?\"ahora\":m<60?\"hace \"+m+\" min\":\"hace \"+Math.floor(m/60)+\" h\"};\nvar LABEL = {nuevo:\"Nuevo\",preparando:\"En preparación\",listo:\"Listo para servir\",entregado:\"Entregado\"};\nvar CALL = {mesero:\"Llama al mesero\",cuenta:\"Pide la cuenta\",tomar_pedido:\"Quiere que le tomen el pedido\"};\nvar S = {}; // estado de la pantalla\nvar app = $(\"#app\");\n\nfunction call(accion, d){\n  return new Promise(function(ok, no){\n    google.script.run.withSuccessHandler(function(res){res&&res.ok?ok(res.data):no(new Error(res?res.error:\"Sin respuesta\"))})\n      .withFailureHandler(function(e){no(new Error(\"Sin conexión. Revisa el internet e intenta de nuevo.\"))}).api(accion, d||{});\n  });\n}\nfunction toast(m){var t=$(\"#toast\");t.textContent=m;t.hidden=false;clearTimeout(toast.t);toast.t=setTimeout(function(){t.hidden=true},3500)}\nfunction link(q){return BOOT.url+\"?\"+Object.keys(q).map(function(k){return k+\"=\"+encodeURIComponent(q[k])}).join(\"&\")}\nfunction store(k,v){try{if(v===undefined)return localStorage.getItem(\"mesaqr-\"+k);if(v===null)localStorage.removeItem(\"mesaqr-\"+k);else localStorage.setItem(\"mesaqr-\"+k,v)}catch(e){}}\nvar actx=null;\nfunction beep(){try{actx=actx||new (window.AudioContext||window.webkitAudioContext)();[0,.25,.5].forEach(function(t){var o=actx.createOscillator(),g=actx.createGain();o.frequency.value=880;o.connect(g);g.connect(actx.destination);g.gain.setValueAtTime(.35,actx.currentTime+t);g.gain.exponentialRampToValueAtTime(.001,actx.currentTime+t+.2);o.start(actx.currentTime+t);o.stop(actx.currentTime+t+.2)})}catch(e){}}\ndocument.addEventListener(\"pointerdown\",function(){try{actx=actx||new (window.AudioContext||window.webkitAudioContext)();actx.resume()}catch(e){}},{once:true});\nfunction setNav(items, on){\n  $(\"#nav\").innerHTML=items.map(function(x){return '<button data-a=\"tab\" data-t=\"'+x[0]+'\" class=\"'+(x[0]===on?\"on\":\"\")+'\">'+x[1]+'</button>'}).join(\"\");\n}\nfunction fail(e){app.innerHTML='<div class=\"narrow card center\" style=\"margin-top:30px\"><h2>Ups</h2><p>'+esc(e.message)+'</p><button class=\"p\" onclick=\"location.reload()\">Intentar de nuevo</button></div>'}\nfunction busy(btn,on){if(btn){btn.disabled=on}}\n\n/* ======================= CLIENTE EN LA MESA ======================= */\nfunction iniciarCliente(){\n  S={modo:\"cliente\",cart:{},cat:\"Todo\",sheet:false};\n  call(\"menuMesa\",{r:BOOT.r,mesa:BOOT.mesa}).then(function(d){\n    S.d=d; S.items={}; d.menu.forEach(function(m){S.items[m.id]=m});\n    $(\"#logo\").textContent=d.restaurante; renderCliente();\n    setInterval(function(){\n      if(S.sheet)return;\n      call(\"misPedidos\",{r:BOOT.r,mesa:BOOT.mesa}).then(function(p){\n        var antes=JSON.stringify(S.d.pedidos.map(function(o){return o.estado}));\n        S.d.pedidos=p; if(JSON.stringify(p.map(function(o){return o.estado}))!==antes&&!S.sheet)renderCliente();\n      }).catch(function(){});\n    },15000);\n  }).catch(fail);\n}\nfunction renderCliente(){\n  var d=S.d, cart=S.cart;\n  var lines=Object.keys(cart).filter(function(id){return cart[id].qty>0&&S.items[id]});\n  var count=0,total=0; lines.forEach(function(id){count+=cart[id].qty;total+=S.items[id].precio*cart[id].qty});\n  var cats=[\"Todo\"]; d.menu.forEach(function(m){if(cats.indexOf(m.categoria)<0)cats.push(m.categoria)});\n  var secs=cats.slice(1).filter(function(c){return S.cat===\"Todo\"||S.cat===c});\n  var h='<div class=\"narrow\" style=\"padding-bottom:90px\">'+\n    '<div class=\"row\"><div><h2>'+esc(d.restaurante)+'</h2><p class=\"mute\" style=\"margin:2px 0 0\">'+esc(d.mesa)+'</p></div><button class=\"s\" data-a=\"llamar\" data-t=\"mesero\">Llamar mesero</button></div>'+\n    '<div class=\"card\" style=\"background:var(--soft);border:0;margin-top:12px\"><b>¿Cómo quieres pedir?</b><p class=\"mute\" style=\"margin:4px 0 10px\">Elige tus platos y envíalos a cocina, o si prefieres, el mesero llega a tomarte la orden.</p>'+\n    '<div class=\"row\" style=\"justify-content:flex-start\"><button class=\"s\" data-a=\"llamar\" data-t=\"tomar_pedido\">Que el mesero me tome el pedido</button><button class=\"s\" data-a=\"llamar\" data-t=\"cuenta\">Pedir la cuenta</button></div></div>';\n  if(d.pedidos.length){\n    h+='<h3 style=\"margin:16px 0 8px\">Tus pedidos</h3><div class=\"grid\">'+d.pedidos.map(function(o){return '<div class=\"card row\"><div><b>Pedido #'+o.numero+' · '+money(o.total)+'</b><div class=\"mute\">'+o.items.map(function(i){return i.q+\"× \"+esc(i.n)}).join(\", \")+'</div></div><span class=\"tag t-'+o.estado+'\">'+LABEL[o.estado]+'</span></div>'}).join(\"\")+'</div>';\n  }\n  h+='<div class=\"cats\" style=\"margin-top:14px\">'+cats.map(function(c){return '<button class=\"'+(c===S.cat?\"p\":\"s\")+'\" data-a=\"cat\" data-c=\"'+esc(c)+'\">'+esc(c)+'</button>'}).join(\"\")+'</div>';\n  if(!d.menu.length) h+='<p class=\"mute\">El menú todavía está vacío.</p>';\n  secs.forEach(function(c){\n    h+='<h3 style=\"margin:14px 0 8px\">'+esc(c)+'</h3><div class=\"grid\">'+d.menu.filter(function(m){return m.categoria===c}).map(function(m){\n      var q=(cart[m.id]&&cart[m.id].qty)||0;\n      return '<div class=\"card item\"><div class=\"pic\">'+(m.foto?'<img src=\"'+esc(m.foto)+'\" alt=\"\" loading=\"lazy\">':esc(m.nombre.charAt(0)))+'</div><div style=\"flex:1\"><b>'+esc(m.nombre)+'</b><div class=\"mute\">'+esc(m.descripcion)+'</div><b style=\"color:var(--brand2)\">'+money(m.precio)+'</b></div>'+\n        (q?'<div class=\"qty\"><button class=\"s\" data-a=\"add\" data-i=\"'+m.id+'\" data-d=\"-1\" aria-label=\"Quitar\">−</button><b>'+q+'</b><button class=\"p\" data-a=\"add\" data-i=\"'+m.id+'\" data-d=\"1\" aria-label=\"Agregar uno\">+</button></div>':'<button class=\"p\" data-a=\"add\" data-i=\"'+m.id+'\" data-d=\"1\">Agregar</button>')+'</div>';\n    }).join(\"\")+'</div>';\n  });\n  h+='</div>';\n  if(count&&!S.sheet) h+='<div class=\"float\"><button class=\"p\" data-a=\"abrir\"><span>Ver pedido ('+count+')</span><span>'+money(total)+'</span></button></div>';\n  if(S.sheet) h+='<div class=\"sheet\" data-a=\"cerrar\"><div data-stop=\"1\"><div class=\"row\"><h2>Tu pedido · '+esc(d.mesa)+'</h2><button class=\"s\" data-a=\"cerrar\" aria-label=\"Cerrar\">✕</button></div>'+\n    '<div class=\"grid\" style=\"margin-top:12px\">'+lines.map(function(id){var l=cart[id],m=S.items[id];return '<div><div class=\"row\"><span><b>'+l.qty+'×</b> '+esc(m.nombre)+'</span><b>'+money(m.precio*l.qty)+'</b></div><input data-nota=\"'+id+'\" placeholder=\"Nota (ej. sin cebolla)\" value=\"'+esc(l.nota||\"\")+'\" maxlength=\"120\" style=\"margin-top:6px\"></div>'}).join(\"\")+'</div>'+\n    '<input id=\"cname\" placeholder=\"Tu nombre (opcional)\" maxlength=\"60\" style=\"margin-top:12px\" value=\"'+esc(S.cliente||\"\")+'\">'+\n    '<textarea id=\"cnotes\" placeholder=\"Comentarios para la cocina (opcional)\" rows=\"2\" maxlength=\"300\" style=\"margin-top:8px\"></textarea>'+\n    '<div class=\"row\" style=\"margin:12px 0;font-size:20px\"><b>Total</b><b>'+money(total)+'</b></div>'+\n    '<button class=\"p\" style=\"width:100%;min-height:56px;font-size:18px\" data-a=\"enviar\">Enviar pedido a cocina</button></div></div>';\n  app.innerHTML=h;\n}\n\n/* ======================= PERSONAL (cocina, meseros, admin) ======================= */\nfunction iniciarPersonal(){\n  S={modo:\"personal\",pin:store(\"pin-\"+BOOT.r)||\"\",tab:BOOT.p||\"\",version:\"\",pedidos:[],llamadas:[],prevNew:null,prevCalls:null,dias:1};\n  if(!S.pin) return pantallaPin();\n  call(\"entrar\",{r:BOOT.r,pin:S.pin}).then(entrado).catch(function(e){store(\"pin-\"+BOOT.r,null);pantallaPin(e.message)});\n}\nfunction pantallaPin(msg){\n  setNav([],\"\");\n  app.innerHTML='<form class=\"narrow card center\" style=\"max-width:420px;margin-top:30px\" data-f=\"pin\"><h2>Entrada del personal</h2><p class=\"mute\">Escribe el PIN que te dio el administrador.</p>'+\n    '<input id=\"pin\" class=\"pin\" inputmode=\"numeric\" autocomplete=\"off\" maxlength=\"8\" required autofocus>'+(msg?'<div class=\"err\">'+esc(msg)+'</div>':'')+\n    '<button class=\"p\" style=\"width:100%;margin-top:12px\">Entrar</button></form>';\n}\nfunction entrado(d){\n  S.rol=d.rol; $(\"#logo\").textContent=d.restaurante;\n  var tabs=[[\"cocina\",\"Cocina\"],[\"meseros\",\"Meseros\"]];\n  if(S.rol===\"admin\") tabs=tabs.concat([[\"dashboard\",\"Dashboard\"],[\"menu\",\"Menú\"],[\"mesas\",\"Mesas y QR\"]]);\n  tabs.push([\"salir\",\"Salir\"]);\n  S.tabs=tabs;\n  if(!tabs.some(function(t){return t[0]===S.tab})) S.tab=S.rol===\"admin\"?\"dashboard\":\"cocina\";\n  abrirTab(S.tab);\n  clearInterval(S.timer);\n  S.timer=setInterval(function(){if(S.tab===\"cocina\"||S.tab===\"meseros\")cargarTablero()},4000);\n}\nfunction abrirTab(t){\n  if(t===\"salir\"){store(\"pin-\"+BOOT.r,null);clearInterval(S.timer);S.pin=\"\";return pantallaPin()}\n  S.tab=t; setNav(S.tabs,t); scrollTo(0,0);\n  if(t===\"cocina\"||t===\"meseros\"){S.version=\"\";renderTablero();cargarTablero()}\n  else if(t===\"dashboard\") cargarDashboard();\n  else { app.innerHTML='<p class=\"mute\">Cargando…</p>'; cargarAdmin(); }\n}\nfunction cargarTablero(){\n  if(S.cargando)return; S.cargando=true;\n  call(\"tablero\",{r:BOOT.r,pin:S.pin,version:S.version}).then(function(d){\n    S.cargando=false;\n    if(d.igual)return;\n    S.version=d.version; S.pedidos=d.pedidos; S.llamadas=d.llamadas;\n    var nuevos=d.pedidos.filter(function(o){return o.estado===\"nuevo\"}).map(function(o){return o.id}), ll=d.llamadas.map(function(c){return c.id});\n    if(S.prevNew&&S.tab===\"cocina\"&&nuevos.some(function(i){return S.prevNew.indexOf(i)<0}))beep();\n    if(S.prevCalls&&S.tab===\"meseros\"&&(ll.some(function(i){return S.prevCalls.indexOf(i)<0})||d.pedidos.some(function(o){return o.estado===\"listo\"&&S.prevListos.indexOf(o.id)<0})))beep();\n    S.prevNew=nuevos; S.prevCalls=ll; S.prevListos=d.pedidos.filter(function(o){return o.estado===\"listo\"}).map(function(o){return o.id});\n    if(S.tab===\"cocina\"||S.tab===\"meseros\")renderTablero();\n  }).catch(function(e){S.cargando=false;if(/PIN/.test(e.message)){store(\"pin-\"+BOOT.r,null);pantallaPin(e.message)}});\n}\nvar COLS=[[\"nuevo\",\"Nuevos\",\"preparando\",\"Empezar\"],[\"preparando\",\"En preparación\",\"listo\",\"¡Listo!\"],[\"listo\",\"Listos para servir\",\"entregado\",\"Entregado\"]];\nfunction items(o){return o.items.map(function(i){return i.q+\"× \"+esc(i.n)}).join(\", \")}\nfunction renderTablero(){\n  if(S.tab===\"cocina\"){\n    app.innerHTML='<div class=\"row\" style=\"margin-bottom:12px\"><h1 class=\"big\">Cocina</h1><span class=\"mute\">Los pedidos llegan solos. Toca la pantalla una vez para activar el sonido.</span></div>'+\n    '<div class=\"cols\">'+COLS.map(function(c){var l=S.pedidos.filter(function(o){return o.estado===c[0]}).sort(function(a,b){return a.t-b.t});\n      return '<section class=\"col\"><h2>'+c[1]+'<span class=\"tag\" style=\"background:var(--card)\">'+l.length+'</span></h2><div class=\"grid\">'+\n      (l.length?l.map(function(o){return '<article class=\"card order\"><div class=\"row\"><h3>#'+o.numero+' · '+esc(o.mesa)+'</h3><span class=\"mute\">'+ago(o.t)+'</span></div>'+(o.cliente?'<div class=\"mute\">'+esc(o.cliente)+'</div>':'')+\n        '<ul>'+o.items.map(function(i){return '<li><b>'+i.q+'×</b> '+esc(i.n)+(i.nota?'<div class=\"note\">→ '+esc(i.nota)+'</div>':'')+'</li>'}).join(\"\")+'</ul>'+\n        (o.notas?'<p class=\"card\" style=\"padding:8px;background:var(--amber);border:0;margin:0 0 8px\">Nota: '+esc(o.notas)+'</p>':'')+\n        '<button class=\"p\" style=\"width:100%\" data-a=\"mover\" data-id=\"'+o.id+'\" data-s=\"'+c[2]+'\">'+c[3]+'</button></article>'}).join(\"\"):'<p class=\"mute center\" style=\"padding:20px 0\">Sin pedidos</p>')+'</div></section>'}).join(\"\")+'</div>';\n  } else {\n    var pend=S.llamadas.slice().sort(function(a,b){return a.t-b.t}), ready=S.pedidos.filter(function(o){return o.estado===\"listo\"});\n    var open={}; S.pedidos.filter(function(o){return !o.cobrado}).forEach(function(o){(open[o.mesa]=open[o.mesa]||[]).push(o)});\n    app.innerHTML='<h1 class=\"big\" style=\"margin-bottom:12px\">Meseros</h1><div class=\"cols\" style=\"grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr))\">'+\n      '<section class=\"col\" style=\"background:var(--red)\"><h2>Llamadas de mesas<span class=\"tag\" style=\"background:var(--card)\">'+pend.length+'</span></h2><div class=\"grid\">'+\n      (pend.length?pend.map(function(c){return '<div class=\"card row\"><div><b>'+esc(c.mesa)+'</b><div>'+CALL[c.tipo]+' · <span class=\"mute\">'+ago(c.t)+'</span></div></div><button class=\"p\" data-a=\"atender\" data-id=\"'+c.id+'\">Atendida</button></div>'}).join(\"\"):'<p class=\"mute\">Ninguna mesa está llamando</p>')+'</div></section>'+\n      '<section class=\"col\" style=\"background:var(--green)\"><h2>Listos para llevar<span class=\"tag\" style=\"background:var(--card)\">'+ready.length+'</span></h2><div class=\"grid\">'+\n      (ready.length?ready.map(function(o){return '<div class=\"card row\"><div><b>#'+o.numero+' · '+esc(o.mesa)+'</b><div class=\"mute\">'+items(o)+'</div></div><button class=\"p\" data-a=\"mover\" data-id=\"'+o.id+'\" data-s=\"entregado\">Entregado</button></div>'}).join(\"\"):'<p class=\"mute\">Nada pendiente de entregar</p>')+'</div></section></div>'+\n      '<h2 style=\"margin:20px 0 10px\">Cuentas abiertas por mesa</h2><div class=\"grid\" style=\"grid-template-columns:repeat(auto-fill,minmax(min(100%,260px),1fr))\">'+\n      (Object.keys(open).length?Object.keys(open).sort().map(function(t){var l=open[t];return '<div class=\"card\"><div class=\"row\"><h3>'+esc(t)+'</h3><b style=\"font-size:20px\">'+money(l.reduce(function(s,o){return s+o.total},0))+'</b></div>'+\n        l.map(function(o){return '<div class=\"row mute\" style=\"margin-top:6px\"><span>#'+o.numero+' · '+money(o.total)+'</span><span class=\"tag t-'+o.estado+'\">'+LABEL[o.estado]+'</span></div>'}).join(\"\")+\n        '<button class=\"s\" style=\"width:100%;margin-top:10px\" data-a=\"cobrar\" data-t=\"'+esc(t)+'\">Marcar cobrada</button></div>'}).join(\"\"):'<p class=\"mute\">No hay cuentas abiertas</p>')+'</div>';\n  }\n}\nfunction cargarDashboard(){\n  app.innerHTML='<p class=\"mute\">Cargando ventas…</p>';\n  call(\"dashboard\",{r:BOOT.r,pin:S.pin,dias:S.dias}).then(function(d){if(S.tab===\"dashboard\")renderDashboard(d.pedidos)}).catch(fail);\n}\nfunction renderDashboard(lista){\n  var sales=0,paid=0,top={},byT={},byH={};\n  lista.forEach(function(o){sales+=o.total;if(o.cobrado)paid+=o.total;byT[o.mesa]=(byT[o.mesa]||0)+o.total;\n    o.items.forEach(function(i){top[i.n]=(top[i.n]||0)+i.q});\n    var k=S.dias===1?new Date(o.t).getHours()+\":00\":o.dia; byH[k]=(byH[k]||0)+o.total;});\n  var tl=Object.keys(top).map(function(k){return [k,top[k]]}).sort(function(a,b){return b[1]-a[1]}).slice(0,8), mx=Math.max.apply(null,[1].concat(tl.map(function(x){return x[1]})));\n  var mt=Math.max.apply(null,[1].concat(Object.keys(byT).map(function(k){return byT[k]})));\n  var hk=Object.keys(byH).sort(function(a,b){return S.dias===1?parseInt(a)-parseInt(b):a<b?-1:1}), mh=Math.max.apply(null,[1].concat(hk.map(function(k){return byH[k]})));\n  var rangos=[[1,\"Hoy\"],[7,\"7 días\"],[30,\"30 días\"]];\n  app.innerHTML='<div class=\"row\" style=\"margin-bottom:12px\"><h1 class=\"big\">Dashboard</h1><div class=\"cats\" style=\"padding:0\">'+rangos.map(function(r){return '<button class=\"'+(r[0]===S.dias?\"p\":\"s\")+'\" data-a=\"dias\" data-d=\"'+r[0]+'\">'+r[1]+'</button>'}).join(\"\")+'</div></div>'+\n  '<div class=\"kpis\">'+[[\"Ventas\",money(sales)],[\"Pedidos\",lista.length],[\"Ticket promedio\",money(lista.length?sales/lista.length:0)],[\"Cobrado\",money(paid)]].map(function(k){return '<div class=\"card\"><span class=\"mute\">'+k[0]+'</span><b>'+k[1]+'</b></div>'}).join(\"\")+'</div>'+\n  '<div class=\"grid\" style=\"grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));margin-top:12px\">'+\n  '<section class=\"card\"><h3>Más vendidos</h3>'+(tl.length?tl.map(function(x){return '<div class=\"hbar\"><span>'+esc(x[0])+'</span><i style=\"width:'+(x[1]/mx*100)+'%\"></i><b>'+x[1]+'</b></div>'}).join(\"\"):'<p class=\"mute\">Aún no hay ventas en este periodo.</p>')+'</section>'+\n  '<section class=\"card\"><h3>Ventas por '+(S.dias===1?\"hora\":\"día\")+'</h3>'+(hk.length?hk.map(function(k){return '<div class=\"hbar\"><span>'+esc(k)+'</span><i style=\"width:'+(byH[k]/mh*100)+'%\"></i><b>'+money(byH[k])+'</b></div>'}).join(\"\"):'<p class=\"mute\">Sin datos todavía</p>')+'</section>'+\n  '<section class=\"card\"><h3>Ventas por mesa</h3>'+(Object.keys(byT).length?Object.keys(byT).sort().map(function(t){return '<div class=\"hbar\"><span>'+esc(t)+'</span><i style=\"width:'+(byT[t]/mt*100)+'%\"></i><b>'+money(byT[t])+'</b></div>'}).join(\"\"):'<p class=\"mute\">Sin datos todavía</p>')+'</section></div>'+\n  '<section class=\"card\" style=\"margin-top:12px\"><h3>Pedidos</h3><table class=\"stack\"><thead><tr><th>#</th><th>Mesa</th><th>Fecha</th><th>Productos</th><th>Estado</th><th>Total</th></tr></thead><tbody>'+\n  (lista.slice().sort(function(a,b){return b.t-a.t}).slice(0,300).map(function(o){return '<tr><td><b>'+o.numero+'</b></td><td>'+esc(o.mesa)+'</td><td>'+new Date(o.t).toLocaleString(\"es-SV\",{day:\"2-digit\",month:\"2-digit\",hour:\"2-digit\",minute:\"2-digit\"})+'</td><td>'+items(o)+'</td><td><span class=\"tag t-'+o.estado+'\">'+LABEL[o.estado]+'</span>'+(o.cobrado?' <span class=\"mute\">cobrado</span>':'')+'</td><td><b>'+money(o.total)+'</b></td></tr>'}).join(\"\")||'<tr><td colspan=\"6\" class=\"mute\">Sin pedidos en este periodo</td></tr>')+\n  '</tbody></table></section>';\n}\nfunction cargarAdmin(){\n  call(\"menuAdmin\",{r:BOOT.r,pin:S.pin}).then(function(d){S.adm=d;if(S.tab===\"menu\")renderMenu();else if(S.tab===\"mesas\")renderMesas()}).catch(fail);\n}\nfunction renderMenu(){\n  var d=S.adm, e=S.editando;\n  var cats=[]; d.menu.forEach(function(m){if(cats.indexOf(m.categoria)<0)cats.push(m.categoria)});\n  var form='<form class=\"card\" data-f=\"producto\" style=\"margin-bottom:12px\"><h3>'+(e&&e.id?\"Editar producto\":\"Agregar producto\")+'</h3>'+\n    '<div class=\"grid\" style=\"grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:0 12px\">'+\n    '<div><label>Nombre</label><input name=\"nombre\" required maxlength=\"80\" value=\"'+esc(e&&e.nombre)+'\"></div>'+\n    '<div><label>Categoría</label><input name=\"categoria\" list=\"cats\" maxlength=\"40\" placeholder=\"Ej. Bebidas\" value=\"'+esc(e&&e.categoria)+'\"><datalist id=\"cats\">'+cats.map(function(c){return '<option value=\"'+esc(c)+'\">'}).join(\"\")+'</datalist></div>'+\n    '<div><label>Precio ($)</label><input name=\"precio\" type=\"number\" step=\"0.01\" min=\"0\" required value=\"'+esc(e?e.precio:\"\")+'\"></div>'+\n    '<div><label>Descripción</label><input name=\"descripcion\" maxlength=\"160\" value=\"'+esc(e&&e.descripcion)+'\"></div>'+\n    '<div style=\"grid-column:1/-1\"><label>Foto (opcional: pega el enlace de una imagen)</label><input name=\"foto\" maxlength=\"500\" placeholder=\"https://…\" value=\"'+esc(e&&e.foto)+'\"></div></div>'+\n    '<div class=\"row\" style=\"justify-content:flex-start;margin-top:12px\"><button class=\"p\">'+(e&&e.id?\"Guardar cambios\":\"Agregar al menú\")+'</button>'+(e?'<button type=\"button\" class=\"s\" data-a=\"cancelarEd\">Cancelar</button>':'')+'</div></form>';\n  app.innerHTML='<div class=\"row\" style=\"margin-bottom:12px\"><h1 class=\"big\">Menú</h1><a href=\"'+esc(d.hoja)+'\" target=\"_blank\" class=\"mute\">Abrir la hoja de cálculo</a></div>'+form+\n    cats.map(function(c){return '<h3 style=\"margin:16px 0 8px\">'+esc(c)+'</h3><div class=\"grid\">'+d.menu.filter(function(m){return m.categoria===c}).map(function(m){\n      return '<div class=\"card item\" style=\"'+(m.disponible?\"\":\"opacity:.6\")+'\"><div class=\"pic\">'+(m.foto?'<img src=\"'+esc(m.foto)+'\" alt=\"\">':esc(m.nombre.charAt(0)))+'</div><div style=\"flex:1\"><b>'+esc(m.nombre)+'</b> · <b style=\"color:var(--brand2)\">'+money(m.precio)+'</b><div class=\"mute\">'+esc(m.descripcion)+'</div>'+(m.disponible?'':'<span class=\"tag t-nuevo\">Agotado</span>')+'</div>'+\n      '<div class=\"row\"><button class=\"s\" data-a=\"disp\" data-id=\"'+m.id+'\">'+(m.disponible?\"Marcar agotado\":\"Disponible\")+'</button><button class=\"s\" data-a=\"editar\" data-id=\"'+m.id+'\">Editar</button><button class=\"d\" data-a=\"borrarProd\" data-id=\"'+m.id+'\" aria-label=\"Borrar\">Borrar</button></div></div>'}).join(\"\")+'</div>'}).join(\"\");\n}\nfunction renderMesas(){\n  var d=S.adm;\n  app.innerHTML='<div class=\"row noprint\" style=\"margin-bottom:12px\"><h1 class=\"big\">Mesas y QR</h1><button class=\"p\" data-a=\"imprimir\">Imprimir los QR</button></div>'+\n  '<div class=\"card noprint\" style=\"margin-bottom:12px\"><h3>Enlaces para tu personal</h3><p class=\"mute\" style=\"margin:4px 0 8px\">Abre este enlace en la tablet de cocina y en los celulares de los meseros. Entran con el PIN de personal: <b>'+esc(d.pinPersonal)+'</b> (no les des tu PIN de administrador).</p>'+\n  '<div class=\"copy\"><input readonly value=\"'+esc(link({r:BOOT.r}))+'\"><button class=\"s\" data-a=\"copiar\">Copiar</button></div></div>'+\n  '<form class=\"card row noprint\" data-f=\"mesa\" style=\"margin-bottom:12px;justify-content:flex-start\"><input name=\"nombre\" placeholder=\"Nombre de la nueva mesa (ej. Mesa 7, Terraza 1)\" maxlength=\"40\" required style=\"flex:1;min-width:200px\"><button class=\"p\">Agregar mesa</button></form>'+\n  '<div class=\"qrs\">'+d.mesas.map(function(m){return '<div class=\"qr\" style=\"'+(m.activa?\"\":\"opacity:.5\")+'\"><h3>'+esc(m.nombre)+'</h3><canvas data-qr=\"'+esc(link({r:BOOT.r,mesa:m.id}))+'\"></canvas><p style=\"margin:4px 0 0;font-weight:600\">Escanea para ver el menú y pedir</p>'+\n    '<div class=\"row noprint\" style=\"justify-content:center;margin-top:8px\"><a href=\"'+esc(link({r:BOOT.r,mesa:m.id}))+'\" target=\"_blank\">Probar</a><button class=\"s\" data-a=\"mesaActiva\" data-id=\"'+m.id+'\" data-n=\"'+esc(m.nombre)+'\" data-v=\"'+(m.activa?0:1)+'\" style=\"min-height:36px\">'+(m.activa?\"Desactivar\":\"Activar\")+'</button><button class=\"s\" data-a=\"nuevoQr\" data-id=\"'+m.id+'\" style=\"min-height:36px\">QR nuevo</button></div></div>'}).join(\"\")+'</div>';\n  dibujarQRs();\n}\nfunction dibujarQRs(){\n  document.querySelectorAll(\"canvas[data-qr]\").forEach(function(c){\n    if(window.QRious) new QRious({element:c,value:c.dataset.qr,size:360,padding:8});\n    else c.outerHTML='<p class=\"mute\" style=\"word-break:break-all\">'+esc(c.dataset.qr)+'</p>';\n  });\n}\n\n/* ======================= PANEL DEL DUEÑO (tú) ======================= */\nfunction iniciarDueno(){\n  S={modo:\"dueno\",clave:sessionStorage.getItem(\"mesaqr-clave\")||\"\"};\n  setNav([],\"\");\n  call(\"estadoDueno\",{}).then(function(d){\n    if(!d.tieneClave) return pantallaClave(true);\n    if(!S.clave) return pantallaClave(false);\n    cargarRestaurantes();\n  }).catch(fail);\n}\nfunction pantallaClave(nueva,msg){\n  app.innerHTML='<form class=\"narrow card\" style=\"max-width:460px;margin-top:30px\" data-f=\"'+(nueva?\"crearClave\":\"clave\")+'\"><h2>'+(nueva?\"¡MesaQR está funcionando! 🎉\":\"Panel de MesaQR\")+'</h2>'+\n  '<p>'+(nueva?\"Crea tu <b>clave de dueño</b>. Con ella vas a entrar a este panel para crear restaurantes. Guárdala bien: no se puede recuperar.\":\"Escribe tu clave de dueño.\")+'</p>'+\n  '<input id=\"clave\" type=\"password\" minlength=\"6\" required autofocus placeholder=\"Clave (mínimo 6 caracteres)\">'+(nueva?'<input id=\"clave2\" type=\"password\" minlength=\"6\" required placeholder=\"Repite la clave\" style=\"margin-top:8px\">':'')+\n  (msg?'<div class=\"err\">'+esc(msg)+'</div>':'')+'<button class=\"p\" style=\"width:100%;margin-top:12px\">'+(nueva?\"Crear clave\":\"Entrar\")+'</button></form>';\n}\nfunction cargarRestaurantes(){\n  call(\"listarRestaurantes\",{clave:S.clave}).then(function(d){S.rest=d;renderDueno()}).catch(function(e){sessionStorage.removeItem(\"mesaqr-clave\");S.clave=\"\";pantallaClave(false,e.message)});\n}\nfunction renderDueno(){\n  var d=S.rest;\n  app.innerHTML='<div class=\"row\" style=\"margin-bottom:12px\"><h1 class=\"big\">Mis restaurantes</h1><a href=\"'+esc(d.control)+'\" target=\"_blank\" class=\"mute\">Hoja de control</a></div>'+\n  '<form class=\"card\" data-f=\"crearRest\" style=\"margin-bottom:16px\"><h3>Agregar un restaurante nuevo</h3><p class=\"mute\" style=\"margin:4px 0 0\">Se crea su hoja con un menú de ejemplo, sus mesas con QR y sus PIN. Tarda unos 10 segundos.</p>'+\n  '<div class=\"row\" style=\"margin-top:8px;align-items:flex-end\"><div style=\"flex:2;min-width:200px\"><label>Nombre del restaurante</label><input name=\"nombre\" required maxlength=\"80\" placeholder=\"Ej. Pupusería La Esquina\"></div>'+\n  '<div style=\"flex:1;min-width:120px\"><label>Cantidad de mesas</label><input name=\"mesas\" type=\"number\" min=\"1\" max=\"100\" value=\"6\"></div><button class=\"p\">Crear restaurante</button></div></form>'+\n  (d.lista.length?'<div class=\"grid\">'+d.lista.slice().reverse().map(function(r){return '<div class=\"card\" style=\"'+(r.activo?\"\":\"opacity:.6\")+'\"><div class=\"row\"><div><h3>'+esc(r.nombre)+'</h3><span class=\"mute\">Creado '+esc(r.creado)+(r.activo?'':' · DESACTIVADO')+'</span></div>'+\n    '<div class=\"row\"><a href=\"'+esc(r.hoja)+'\" target=\"_blank\">Hoja</a><button class=\"s\" data-a=\"activo\" data-id=\"'+r.id+'\" data-v=\"'+(r.activo?0:1)+'\">'+(r.activo?\"Desactivar\":\"Activar\")+'</button><button class=\"s\" data-a=\"pins\" data-id=\"'+r.id+'\">Cambiar PIN</button></div></div>'+\n    '<div class=\"grid\" style=\"grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));margin-top:10px\">'+\n    '<div><label>Enlace del restaurante (admin, cocina y meseros)</label><div class=\"copy\"><input readonly value=\"'+esc(link({r:r.id}))+'\"><button class=\"s\" data-a=\"copiar\">Copiar</button></div></div>'+\n    '<div class=\"row\" style=\"justify-content:flex-start;align-items:flex-end;gap:16px\"><div><span class=\"mute\">PIN administrador</span><br><b style=\"font-size:22px\">'+esc(r.pinAdmin)+'</b></div><div><span class=\"mute\">PIN personal</span><br><b style=\"font-size:22px\">'+esc(r.pinPersonal)+'</b></div><a class=\"tag t-listo\" style=\"text-decoration:none\" href=\"'+esc(link({r:r.id}))+'\" target=\"_blank\">Abrir panel</a></div></div></div>'}).join(\"\")+'</div>'\n  :'<p class=\"mute\">Todavía no tienes restaurantes. Crea el primero arriba (puede ser uno de prueba).</p>');\n}\n\n/* ======================= Eventos ======================= */\ndocument.addEventListener(\"input\",function(e){var id=e.target.dataset&&e.target.dataset.nota;if(id&&S.cart&&S.cart[id])S.cart[id].nota=e.target.value;if(e.target.id===\"cname\")S.cliente=e.target.value});\ndocument.addEventListener(\"submit\",function(e){\n  var f=e.target, k=f.dataset.f; if(!k)return; e.preventDefault();\n  var btn=f.querySelector(\"button:not([type=button])\"); busy(btn,true);\n  var v=function(n){return f.elements[n]?f.elements[n].value:\"\"};\n  var listo=function(){busy(btn,false)};\n  if(k===\"pin\"){S.pin=$(\"#pin\").value.trim();call(\"entrar\",{r:BOOT.r,pin:S.pin}).then(function(d){store(\"pin-\"+BOOT.r,S.pin);entrado(d)}).catch(function(err){pantallaPin(err.message)})}\n  else if(k===\"crearClave\"){if($(\"#clave\").value!==$(\"#clave2\").value){listo();return toast(\"Las dos claves no son iguales\")}\n    var c=$(\"#clave\").value;call(\"crearClave\",{clave:c}).then(function(){S.clave=c;sessionStorage.setItem(\"mesaqr-clave\",c);cargarRestaurantes()}).catch(function(err){pantallaClave(true,err.message)})}\n  else if(k===\"clave\"){S.clave=$(\"#clave\").value;sessionStorage.setItem(\"mesaqr-clave\",S.clave);cargarRestaurantes()}\n  else if(k===\"crearRest\"){btn.textContent=\"Creando… (unos segundos)\";call(\"crearRestaurante\",{clave:S.clave,nombre:v(\"nombre\"),mesas:v(\"mesas\")}).then(function(){toast(\"¡Restaurante creado!\");cargarRestaurantes()}).catch(function(err){listo();btn.textContent=\"Crear restaurante\";toast(err.message)})}\n  else if(k===\"producto\"){var e0=S.editando||{};call(\"guardarProducto\",{r:BOOT.r,pin:S.pin,producto:{id:e0.id||\"\",nombre:v(\"nombre\"),categoria:v(\"categoria\"),precio:v(\"precio\"),descripcion:v(\"descripcion\"),foto:v(\"foto\"),disponible:e0.id?e0.disponible:true,orden:e0.orden||0}})\n    .then(function(){toast(\"Guardado\");S.editando=null;cargarAdmin()}).catch(function(err){listo();toast(err.message)})}\n  else if(k===\"mesa\"){call(\"guardarMesa\",{r:BOOT.r,pin:S.pin,nombre:v(\"nombre\")}).then(function(){toast(\"Mesa agregada\");cargarAdmin()}).catch(function(err){listo();toast(err.message)})}\n});\ndocument.addEventListener(\"click\",function(e){\n  var el=e.target.closest(\"[data-a]\"); if(!el) return;\n  var d=el.dataset, a=d.a;\n  if(a===\"cerrar\"&&e.target.closest(\"[data-stop]\")&&!e.target.closest(\"button\")) return;\n  if(a===\"tab\") return abrirTab(d.t);\n  if(a===\"cat\"){S.cat=d.c;renderCliente()}\n  else if(a===\"add\"){var q=Math.max(0,Math.min(50,((S.cart[d.i]&&S.cart[d.i].qty)||0)+ +d.d));S.cart[d.i]={qty:q,nota:(S.cart[d.i]&&S.cart[d.i].nota)||\"\"};renderCliente()}\n  else if(a===\"abrir\"){S.sheet=true;renderCliente()}\n  else if(a===\"cerrar\"){S.sheet=false;renderCliente()}\n  else if(a===\"enviar\"){\n    var its=Object.keys(S.cart).filter(function(id){return S.cart[id].qty>0}).map(function(id){return {id:id,qty:S.cart[id].qty,nota:S.cart[id].nota||\"\"}});\n    if(!its.length)return; el.disabled=true; el.textContent=\"Enviando…\";\n    call(\"pedir\",{r:BOOT.r,mesa:BOOT.mesa,items:its,cliente:$(\"#cname\").value,notas:$(\"#cnotes\").value}).then(function(res){\n      S.cart={};S.sheet=false;toast(\"¡Pedido #\"+res.numero+\" enviado a cocina!\");\n      return call(\"misPedidos\",{r:BOOT.r,mesa:BOOT.mesa}).then(function(p){S.d.pedidos=p}).catch(function(){});\n    }).then(renderCliente).catch(function(err){el.disabled=false;el.textContent=\"Enviar pedido a cocina\";toast(err.message)});\n  }\n  else if(a===\"llamar\"){el.disabled=true;call(\"llamar\",{r:BOOT.r,mesa:BOOT.mesa,tipo:d.t}).then(function(){toast(d.t===\"cuenta\"?\"Le avisamos al mesero que quieres la cuenta\":\"El mesero viene en camino\")}).catch(function(err){toast(err.message)}).then(function(){el.disabled=false})}\n  else if(a===\"mover\"){el.disabled=true;var o=S.pedidos.filter(function(x){return x.id===d.id})[0];if(o)o.estado=d.s;renderTablero();call(\"mover\",{r:BOOT.r,pin:S.pin,id:d.id,estado:d.s}).catch(function(err){toast(err.message)}).then(function(){S.version=\"\";cargarTablero()})}\n  else if(a===\"atender\"){S.llamadas=S.llamadas.filter(function(x){return x.id!==d.id});renderTablero();call(\"atender\",{r:BOOT.r,pin:S.pin,id:d.id}).catch(function(err){toast(err.message)}).then(function(){S.version=\"\";cargarTablero()})}\n  else if(a===\"cobrar\"){el.disabled=true;call(\"cobrar\",{r:BOOT.r,pin:S.pin,mesa:d.t}).then(function(){toast(\"Cuenta de \"+d.t+\" cobrada\");S.version=\"\";cargarTablero()}).catch(function(err){el.disabled=false;toast(err.message)})}\n  else if(a===\"dias\"){S.dias=+d.d;cargarDashboard()}\n  else if(a===\"editar\"){S.editando=S.adm.menu.filter(function(m){return m.id===d.id})[0];renderMenu();scrollTo(0,0)}\n  else if(a===\"cancelarEd\"){S.editando=null;renderMenu()}\n  else if(a===\"disp\"){var m=S.adm.menu.filter(function(x){return x.id===d.id})[0];m.disponible=!m.disponible;renderMenu();call(\"guardarProducto\",{r:BOOT.r,pin:S.pin,producto:m}).catch(function(err){toast(err.message);cargarAdmin()})}\n  else if(a===\"borrarProd\"){if(el.dataset.ok!==\"1\"){el.dataset.ok=\"1\";el.textContent=\"¿Seguro?\";return}el.disabled=true;call(\"borrarProducto\",{r:BOOT.r,pin:S.pin,id:d.id}).then(function(){toast(\"Producto borrado\");cargarAdmin()}).catch(function(err){toast(err.message)})}\n  else if(a===\"mesaActiva\"){el.disabled=true;call(\"guardarMesa\",{r:BOOT.r,pin:S.pin,id:d.id,nombre:d.n,activa:d.v===\"1\"}).then(cargarAdmin).catch(function(err){toast(err.message)})}\n  else if(a===\"nuevoQr\"){if(el.dataset.ok!==\"1\"){el.dataset.ok=\"1\";el.textContent=\"¿Seguro? El QR viejo dejará de funcionar\";return}el.disabled=true;call(\"nuevoQrMesa\",{r:BOOT.r,pin:S.pin,id:d.id}).then(function(){toast(\"QR nuevo listo: imprímelo\");cargarAdmin()}).catch(function(err){toast(err.message)})}\n  else if(a===\"imprimir\"){window.print()}\n  else if(a===\"copiar\"){var inp=el.parentNode.querySelector(\"input\");inp.select();var ok=false;try{ok=document.execCommand(\"copy\")}catch(x){}if(!ok&&navigator.clipboard)navigator.clipboard.writeText(inp.value);toast(\"Enlace copiado\")}\n  else if(a===\"activo\"){el.disabled=true;call(\"editarRestaurante\",{clave:S.clave,id:d.id,activo:d.v===\"1\"}).then(cargarRestaurantes).catch(function(err){toast(err.message)})}\n  else if(a===\"pins\"){if(el.dataset.ok!==\"1\"){el.dataset.ok=\"1\";el.textContent=\"¿Seguro? Cambia ambos PIN\";return}el.disabled=true;call(\"editarRestaurante\",{clave:S.clave,id:d.id,nuevosPins:true}).then(function(){toast(\"PIN nuevos creados\");cargarRestaurantes()}).catch(function(err){toast(err.message)})}\n});\n\nif(BOOT.r&&BOOT.mesa) iniciarCliente();\nelse if(BOOT.r) iniciarPersonal();\nelse iniciarDueno();\n})();\n</script>\n</body>\n</html>\n";
