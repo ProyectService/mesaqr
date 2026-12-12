@@ -101,7 +101,8 @@ function agregar_(sh, nombre, obj) {
 function setCol_(sh, fila, nombreCol, valor) {
   var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
   var c = head.indexOf(nombreCol);
-  if (c >= 0) sh.getRange(fila, c + 1).setValue(valor);
+  if (c < 0) { c = head.length; sh.getRange(1, c + 1).setValue(nombreCol).setFontWeight('bold'); }
+  sh.getRange(fila, c + 1).setValue(valor);
 }
 
 /* =================== Hoja de control (tus restaurantes) =================== */
@@ -163,8 +164,9 @@ function versionDe_(rid) {
 var COLS = {
   Menu: ['id', 'categoria', 'nombre', 'descripcion', 'precio', 'disponible', 'foto', 'orden'],
   Mesas: ['id', 'nombre', 'activa'],
-  Pedidos: ['id', 'numero', 'dia', 'fecha', 'mesaId', 'mesa', 'cliente', 'notas', 'productos', 'total', 'estado', 'cobrado', 'tipo', 'cuenta'],
-  Llamadas: ['id', 'fecha', 'mesaId', 'mesa', 'tipo', 'estado', 'detalle']
+  Pedidos: ['id', 'numero', 'dia', 'fecha', 'mesaId', 'mesa', 'cliente', 'notas', 'productos', 'total', 'estado', 'cobrado', 'tipo', 'cuenta', 'mesero', 'cobradoPor'],
+  Llamadas: ['id', 'fecha', 'mesaId', 'mesa', 'tipo', 'estado', 'detalle', 'atendio'],
+  Personal: ['id', 'nombre', 'rol', 'pin', 'activo']
 };
 
 var MENU_EJEMPLO = [
@@ -216,14 +218,46 @@ function esDueno_(d) {
 }
 function exigirDueno_(d) { if (!esDueno_(d)) throw new Error('Clave de dueño incorrecta.'); }
 
-/** Devuelve 'admin', 'personal' o lanza error */
-function rol_(d) {
+/* Personal con PIN propio (meseros y cocina) */
+function hojaPersonal_(ss) {
+  var sh = ss.getSheetByName('Personal');
+  if (!sh) {
+    sh = ss.insertSheet('Personal');
+    sh.getRange(1, 1, 1, COLS.Personal.length).setValues([COLS.Personal]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+function personal_(rid) {
+  var c = CacheService.getScriptCache(), k = 'pers_' + rid, hit = c.get(k);
+  if (hit) return JSON.parse(hit);
+  var l = filas_(hojaPersonal_(ss_(rid))).map(function (p) {
+    return { id: String(p.id), nombre: String(p.nombre), rol: String(p.rol || 'mesero'), pin: String(p.pin),
+      activo: p.activo !== false && String(p.activo).toUpperCase() !== 'FALSE' };
+  });
+  c.put(k, JSON.stringify(l), 600);
+  return l;
+}
+function pinLibre_(rid) {
+  var r = restaurante_(rid), usados = {};
+  usados[r.pinAdmin] = 1; usados[r.pinPersonal] = 1;
+  personal_(rid).forEach(function (p) { usados[p.pin] = 1; });
+  for (var i = 0; i < 200; i++) { var p = pin_(); if (!usados[p]) return p; }
+  throw new Error('No se pudo crear un PIN, intenta de nuevo.');
+}
+
+/** Devuelve { rol: 'admin' | 'personal', nombre, id } o lanza error */
+function auth_(d) {
   var r = restaurante_(d.r);
   var pin = String(d.pin || '');
-  if (pin && pin === r.pinAdmin) return 'admin';
-  if (pin && pin === r.pinPersonal) return 'personal';
+  if (!pin) throw new Error('PIN incorrecto.');
+  if (pin === r.pinAdmin) return { rol: 'admin', nombre: 'Administrador', id: '' };
+  if (pin === r.pinPersonal) return { rol: 'personal', nombre: '', id: '' };
+  var p = personal_(d.r).filter(function (x) { return x.activo && x.pin === pin; })[0];
+  if (p) return { rol: 'personal', nombre: p.nombre, id: p.id, tipo: p.rol };
   throw new Error('PIN incorrecto.');
 }
+function rol_(d) { return auth_(d).rol; }
 function exigirAdmin_(d) { if (rol_(d) !== 'admin') throw new Error('Sólo el administrador puede hacer esto.'); }
 
 /* ============================ Acciones ============================ */
@@ -359,7 +393,8 @@ var ACCIONES = {
   /* ---------- Personal: cocina y meseros (PIN) ---------- */
   entrar: function (d) {
     var r = restaurante_(d.r);
-    return { rol: rol_(d), restaurante: r.nombre };
+    var a = auth_(d);
+    return { rol: a.rol, nombre: a.nombre, tipo: a.tipo || '', restaurante: r.nombre };
   },
   tablero: function (d) {
     rol_(d);
@@ -374,31 +409,34 @@ var ACCIONES = {
     return { version: v, pedidos: pedidos, llamadas: llamadas };
   },
   mover: function (d) {
-    rol_(d);
+    var quien = auth_(d);
     if (ESTADOS.indexOf(d.estado) < 0) throw new Error('Estado no válido');
     var sh = ss_(d.r).getSheetByName('Pedidos');
     var f = buscarFila_(sh, d.id);
     if (!f) throw new Error('Pedido no encontrado');
     setCol_(sh, f, 'estado', d.estado);
+    if (d.estado === 'entregado' && quien.nombre) setCol_(sh, f, 'mesero', quien.nombre);
     marcarCambio_(d.r);
     return true;
   },
   atender: function (d) {
-    rol_(d);
+    var quien = auth_(d);
     var sh = ss_(d.r).getSheetByName('Llamadas');
     var f = buscarFila_(sh, d.id);
-    if (f) setCol_(sh, f, 'estado', 'atendida');
+    if (f) { setCol_(sh, f, 'estado', 'atendida'); if (quien.nombre) setCol_(sh, f, 'atendio', quien.nombre); }
     marcarCambio_(d.r);
     return true;
   },
   cobrar: function (d) {
-    rol_(d);
+    var quien = auth_(d);
     var sh = ss_(d.r).getSheetByName('Pedidos');
     conLock_(function () {
       filas_(sh, 400).forEach(function (o) {
         var esCuenta = d.cuenta == null || String(o.cuenta || '') === String(d.cuenta);
         if (String(o.mesa) === String(d.mesa) && esCuenta && o.cobrado !== true && o.cobrado !== 'TRUE') {
           setCol_(sh, o._fila, 'cobrado', true);
+          if (quien.nombre) setCol_(sh, o._fila, 'cobradoPor', quien.nombre);
+          if (quien.nombre && !o.mesero) setCol_(sh, o._fila, 'mesero', quien.nombre);
           if (o.estado !== 'entregado') setCol_(sh, o._fila, 'estado', 'entregado');
         }
       });
@@ -420,7 +458,12 @@ var ACCIONES = {
     var prev = todos.filter(function (o) { return o.t >= antes && o.t < desde; });
     var cat = {};
     leerMenu_(ss).forEach(function (m) { cat[m.nombre] = m.categoria; });
-    return { pedidos: lista, anterior: { pedidos: prev.length, ventas: prev.reduce(function (a, o) { return a + o.total; }, 0) }, categorias: cat };
+    var atendidas = {};
+    filas_(ss.getSheetByName('Llamadas')).forEach(function (c) {
+      var t = num_(c.fecha);
+      if (c.atendio && t >= desde && t < hasta) atendidas[c.atendio] = (atendidas[c.atendio] || 0) + 1;
+    });
+    return { atendidas: atendidas, pedidos: lista, anterior: { pedidos: prev.length, ventas: prev.reduce(function (a, o) { return a + o.total; }, 0) }, categorias: cat };
   },
   menuAdmin: function (d) {
     exigirAdmin_(d);
@@ -462,6 +505,30 @@ var ACCIONES = {
     });
     return true;
   },
+  listarPersonal: function (d) {
+    exigirAdmin_(d);
+    return personal_(d.r);
+  },
+  guardarPersona: function (d) {
+    exigirAdmin_(d);
+    var sh = hojaPersonal_(ss_(d.r));
+    var nombre = txt_(d.nombre, 40);
+    if (!nombre) throw new Error('Escribe el nombre.');
+    var rol = d.rol === 'cocina' ? 'cocina' : 'mesero';
+    conLock_(function () {
+      var f = d.id ? buscarFila_(sh, d.id) : 0;
+      if (f) {
+        setCol_(sh, f, 'nombre', nombre); setCol_(sh, f, 'rol', rol); setCol_(sh, f, 'activo', d.activo !== false);
+        if (d.nuevoPin) setCol_(sh, f, 'pin', "'" + pinLibre_(d.r));
+      } else {
+        if (personal_(d.r).some(function (p) { return p.activo && p.nombre.toLowerCase() === nombre.toLowerCase(); }))
+          throw new Error('Ya hay alguien con ese nombre. Usa también el apellido.');
+        agregar_(sh, 'Personal', { id: uid_(), nombre: nombre, rol: rol, pin: "'" + pinLibre_(d.r), activo: true });
+      }
+      CacheService.getScriptCache().remove('pers_' + d.r);
+    });
+    return true;
+  },
   nuevoQrMesa: function (d) {
     exigirAdmin_(d);
     var sh = ss_(d.r).getSheetByName('Mesas');
@@ -483,7 +550,8 @@ function pedidoObj_(o) {
   try { items = JSON.parse(o.productos); } catch (e) {}
   return { id: String(o.id), numero: num_(o.numero), dia: String(o.dia), t: num_(o.fecha), mesa: String(o.mesa), mesaId: String(o.mesaId),
     cliente: String(o.cliente || ''), notas: String(o.notas || ''), items: items, total: num_(o.total), estado: String(o.estado),
-    cobrado: o.cobrado === true || o.cobrado === 'TRUE', tipo: String(o.tipo || 'mesa'), cuenta: String(o.cuenta || '') };
+    cobrado: o.cobrado === true || o.cobrado === 'TRUE', tipo: String(o.tipo || 'mesa'), cuenta: String(o.cuenta || ''),
+    mesero: String(o.mesero || ''), cobradoPor: String(o.cobradoPor || '') };
 }
 
 function pedidosMesa_(ss, mesaId) {
