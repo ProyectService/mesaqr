@@ -90,6 +90,14 @@ function buscarFila_(sh, id) {
   for (var i = ids.length - 1; i >= 0; i--) if (String(ids[i][0]) === String(id)) return i + 2;
   return 0;
 }
+/* Agrega una fila usando los nombres de columna (y crea columnas que falten). */
+function agregar_(sh, nombre, obj) {
+  var head = sh.getRange(1, 1, 1, Math.max(1, sh.getLastColumn())).getValues()[0];
+  COLS[nombre].forEach(function (c) {
+    if (head.indexOf(c) < 0) { sh.getRange(1, head.length + 1).setValue(c).setFontWeight('bold'); head.push(c); }
+  });
+  sh.appendRow(head.map(function (h) { return obj[h] === undefined ? '' : obj[h]; }));
+}
 function setCol_(sh, fila, nombreCol, valor) {
   var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
   var c = head.indexOf(nombreCol);
@@ -155,8 +163,8 @@ function versionDe_(rid) {
 var COLS = {
   Menu: ['id', 'categoria', 'nombre', 'descripcion', 'precio', 'disponible', 'foto', 'orden'],
   Mesas: ['id', 'nombre', 'activa'],
-  Pedidos: ['id', 'numero', 'dia', 'fecha', 'mesaId', 'mesa', 'cliente', 'notas', 'productos', 'total', 'estado', 'cobrado'],
-  Llamadas: ['id', 'fecha', 'mesaId', 'mesa', 'tipo', 'estado']
+  Pedidos: ['id', 'numero', 'dia', 'fecha', 'mesaId', 'mesa', 'cliente', 'notas', 'productos', 'total', 'estado', 'cobrado', 'tipo', 'cuenta'],
+  Llamadas: ['id', 'fecha', 'mesaId', 'mesa', 'tipo', 'estado', 'detalle']
 };
 
 var MENU_EJEMPLO = [
@@ -298,13 +306,17 @@ var ACCIONES = {
     });
     if (!items.length) throw new Error('Tu pedido está vacío o algún producto ya no está disponible.');
     total = Math.round(total * 100) / 100;
+    var paraLlevar = d.tipo === 'llevar';
+    var cuenta = d.separada ? txt_(d.cliente, 60) : '';
+    if (d.separada && !cuenta) throw new Error('Escribe tu nombre para la cuenta separada.');
     var sh = ss.getSheetByName('Pedidos');
     var res = conLock_(function () {
       var dia = hoy_();
       var numero = filas_(sh, 400).reduce(function (mx, o) { return String(o.dia) === dia ? Math.max(mx, num_(o.numero)) : mx; }, 0) + 1;
       var id = uid_();
-      sh.appendRow([id, numero, "'" + dia, Date.now(), String(mesa.id), String(mesa.nombre), txt_(d.cliente, 60), txt_(d.notas, 300),
-        JSON.stringify(items), total, 'nuevo', false]);
+      agregar_(sh, 'Pedidos', { id: id, numero: numero, dia: "'" + dia, fecha: Date.now(), mesaId: String(mesa.id), mesa: String(mesa.nombre),
+        cliente: txt_(d.cliente, 60), notas: txt_(d.notas, 300), productos: JSON.stringify(items), total: total, estado: 'nuevo', cobrado: false,
+        tipo: paraLlevar ? 'llevar' : 'mesa', cuenta: cuenta });
       return { id: id, numero: numero, total: total };
     });
     marcarCambio_(d.r);
@@ -315,10 +327,12 @@ var ACCIONES = {
     var ss = ss_(d.r);
     var mesa = filas_(ss.getSheetByName('Mesas')).filter(function (m) { return String(m.id) === String(d.mesa); })[0];
     if (!mesa) throw new Error('Mesa no válida.');
+    var detalle = d.tipo === 'cuenta' ? (d.detalle === 'separada' ? 'separada' : 'junta') : '';
     var sh = ss.getSheetByName('Llamadas');
     conLock_(function () {
-      var ya = filas_(sh, 100).some(function (c) { return String(c.mesaId) === String(mesa.id) && c.tipo === d.tipo && c.estado === 'pendiente'; });
-      if (!ya) sh.appendRow([uid_(), Date.now(), String(mesa.id), String(mesa.nombre), d.tipo, 'pendiente']);
+      var prev = filas_(sh, 100).filter(function (c) { return String(c.mesaId) === String(mesa.id) && c.tipo === d.tipo && c.estado === 'pendiente'; })[0];
+      if (prev) setCol_(sh, prev._fila, 'detalle', detalle);
+      else agregar_(sh, 'Llamadas', { id: uid_(), fecha: Date.now(), mesaId: String(mesa.id), mesa: String(mesa.nombre), tipo: d.tipo, estado: 'pendiente', detalle: detalle });
     });
     marcarCambio_(d.r);
     return true;
@@ -338,7 +352,7 @@ var ACCIONES = {
       .filter(function (o) { return o.estado !== 'entregado' || !o.cobrado; });
     var llamadas = filas_(ss.getSheetByName('Llamadas'), 150)
       .filter(function (c) { return c.estado === 'pendiente'; })
-      .map(function (c) { return { id: String(c.id), t: num_(c.fecha), mesa: String(c.mesa), tipo: String(c.tipo) }; });
+      .map(function (c) { return { id: String(c.id), t: num_(c.fecha), mesa: String(c.mesa), tipo: String(c.tipo), detalle: String(c.detalle || '') }; });
     return { version: v, pedidos: pedidos, llamadas: llamadas };
   },
   mover: function (d) {
@@ -364,7 +378,8 @@ var ACCIONES = {
     var sh = ss_(d.r).getSheetByName('Pedidos');
     conLock_(function () {
       filas_(sh, 400).forEach(function (o) {
-        if (String(o.mesa) === String(d.mesa) && o.cobrado !== true) {
+        var esCuenta = d.cuenta == null || String(o.cuenta || '') === String(d.cuenta);
+        if (String(o.mesa) === String(d.mesa) && esCuenta && o.cobrado !== true && o.cobrado !== 'TRUE') {
           setCol_(sh, o._fila, 'cobrado', true);
           if (o.estado !== 'entregado') setCol_(sh, o._fila, 'estado', 'entregado');
         }
@@ -444,13 +459,13 @@ function pedidoObj_(o) {
   try { items = JSON.parse(o.productos); } catch (e) {}
   return { id: String(o.id), numero: num_(o.numero), dia: String(o.dia), t: num_(o.fecha), mesa: String(o.mesa), mesaId: String(o.mesaId),
     cliente: String(o.cliente || ''), notas: String(o.notas || ''), items: items, total: num_(o.total), estado: String(o.estado),
-    cobrado: o.cobrado === true || o.cobrado === 'TRUE' };
+    cobrado: o.cobrado === true || o.cobrado === 'TRUE', tipo: String(o.tipo || 'mesa'), cuenta: String(o.cuenta || '') };
 }
 
 function pedidosMesa_(ss, mesaId) {
   var limite = Date.now() - 12 * 3600000;
   return filas_(ss.getSheetByName('Pedidos'), 200).map(pedidoObj_)
     .filter(function (o) { return o.mesaId === String(mesaId) && !o.cobrado && o.t > limite; })
-    .map(function (o) { return { numero: o.numero, estado: o.estado, total: o.total, items: o.items }; })
+    .map(function (o) { return { numero: o.numero, estado: o.estado, total: o.total, items: o.items, tipo: o.tipo, cuenta: o.cuenta }; })
     .reverse();
 }
