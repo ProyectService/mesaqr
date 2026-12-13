@@ -32,14 +32,20 @@ function api(accion, d) {
     if (!f) throw new Error('Acción desconocida');
     return { ok: true, data: f(d) };
   } catch (err) {
-    return { ok: false, error: String(err && err.message || err) };
+    var m = String(err && err.message || err);
+    if (/permiso|permission|autoriz|authoriz/i.test(m))
+      m += ' (Abre el editor de Apps Script, elige la función "instalar" y toca Ejecutar. Después abre esta página en una ventana de incógnito.)';
+    return { ok: false, error: m };
   }
 }
 
-/** Opcional: ejecútalo desde el editor para autorizar y crear la hoja de control. */
+/** Ejecútalo una vez desde el editor (elige "instalar" y toca Ejecutar):
+ *  pide los permisos y crea la hoja de control y la carpeta en tu Drive. */
 function instalar() {
-  hojaControl_();
-  Logger.log('Listo. Ahora implementa como Aplicación web.');
+  var ss = hojaControl_();
+  carpeta_();
+  Logger.log('LISTO. MesaQR quedó instalado en tu Drive: ' + ss.getUrl());
+  Logger.log('Ahora abre la dirección que termina en /exec.');
 }
 
 /* ============================ Utilidades ============================ */
@@ -272,8 +278,8 @@ var ACCIONES = {
       if (props_().getProperty('CLAVE_DUENO')) throw new Error('La clave ya existe.');
       var c = String(d.clave || '');
       if (c.length < 6) throw new Error('Usa al menos 6 caracteres.');
-      props_().setProperty('CLAVE_DUENO', hash_(c));
       hojaControl_();
+      props_().setProperty('CLAVE_DUENO', hash_(c));
       return true;
     });
   },

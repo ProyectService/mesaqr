@@ -88,7 +88,7 @@ var app = $("#app");
 function call(accion, d){
   return new Promise(function(ok, no){
     google.script.run.withSuccessHandler(function(res){res&&res.ok?ok(res.data):no(new Error(res?res.error:"Sin respuesta"))})
-      .withFailureHandler(function(e){no(new Error("Sin conexión. Revisa el internet e intenta de nuevo."))}).api(accion, d||{});
+      .withFailureHandler(function(e){var m=e&&e.message?String(e.message):"";no(new Error(m&&!/network|NetworkError/i.test(m)?m+" (Prueba abrir esta página en una ventana de incógnito, con una sola cuenta de Google.)":"Sin conexión. Revisa el internet e intenta de nuevo."))}).api(accion, d||{});
   });
 }
 function toast(m){var t=$("#toast");t.textContent=m;t.hidden=false;clearTimeout(toast.t);toast.t=setTimeout(function(){t.hidden=true},3500)}
