@@ -383,7 +383,7 @@ function renderDueno(){
   if(!S.resumen&&!S.resumenPedido){S.resumenPedido=true;cargarResumen()}
   app.innerHTML='<div class="row" style="margin-bottom:12px"><h1 class="big">Mis restaurantes</h1><a href="'+esc(d.control)+'" target="_blank" class="mute">Hoja de control</a></div>'+
   '<div id="resumen" style="margin-bottom:16px">'+htmlResumen()+'</div>'+
-  '<form class="card" data-f="crearRest" style="margin-bottom:16px"><h3>Agregar un restaurante nuevo</h3><p class="mute" style="margin:4px 0 0">Se crea su hoja con un menú de ejemplo, sus mesas con QR y sus PIN. Tarda unos 10 segundos.</p>'+
+  '<form class="card" data-f="crearRest" style="margin-bottom:16px"><h3>Agregar un restaurante nuevo</h3><p class="mute" style="margin:4px 0 0">Se crean sus pestañas en tu hoja MesaQR, con un menú de ejemplo, sus mesas con QR y sus PIN. Tarda unos segundos.</p>'+
   '<div class="row" style="margin-top:8px;align-items:flex-end"><div style="flex:2;min-width:200px"><label>Nombre del restaurante</label><input name="nombre" required maxlength="80" placeholder="Ej. Pupusería La Esquina"></div>'+
   '<div style="flex:1;min-width:120px"><label>Cantidad de mesas</label><input name="mesas" type="number" min="1" max="100" value="6"></div><button class="p">Crear restaurante</button></div></form>'+
   (d.lista.length?'<div class="grid">'+d.lista.slice().reverse().map(function(r){return '<div class="card" style="'+(r.activo?"":"opacity:.6")+'"><div class="row"><div><h3>'+esc(r.nombre)+'</h3><span class="mute">Creado '+esc(r.creado)+(r.activo?'':' · DESACTIVADO')+'</span></div>'+

@@ -40,12 +40,11 @@ function api(accion, d) {
 }
 
 /** Ejecútalo una vez desde el editor (elige "instalar" y toca Ejecutar):
- *  pide los permisos y crea la hoja de control y la carpeta en tu Drive. */
+ *  pide los permisos y prepara la hoja de cálculo donde se guarda todo. */
 function instalar() {
   var ss = hojaControl_();
-  carpeta_();
-  Logger.log('LISTO. MesaQR quedó instalado en tu Drive: ' + ss.getUrl());
-  Logger.log('Ahora abre la dirección que termina en /exec.');
+  Logger.log('LISTO. MesaQR quedó instalado en la hoja "' + ss.getName() + '".');
+  Logger.log('Ahora toca Implementar > Nueva implementación.');
 }
 
 /* ============================ Utilidades ============================ */
@@ -114,22 +113,32 @@ function setCol_(sh, fila, nombreCol, valor) {
 
 var COLS_REST = ['id', 'nombre', 'hojaId', 'pinAdmin', 'pinPersonal', 'activo', 'creado'];
 
-function hojaControl_() {
-  var id = props_().getProperty('CONTROL_ID');
-  if (id) {
-    try { return SpreadsheetApp.openById(id); } catch (e) { /* se borró: crear otra */ }
-  }
-  return conLock_(function () {
-    var id2 = props_().getProperty('CONTROL_ID');
-    if (id2) { try { return SpreadsheetApp.openById(id2); } catch (e) {} }
-    var ss = SpreadsheetApp.create('MesaQR · Control (no borrar)');
-    var sh = ss.getSheets()[0];
-    sh.setName('Restaurantes');
-    sh.getRange(1, 1, 1, COLS_REST.length).setValues([COLS_REST]).setFontWeight('bold');
-    sh.setFrozenRows(1);
-    props_().setProperty('CONTROL_ID', ss.getId());
+/* Todo se guarda en la hoja de cálculo donde está pegado este código. */
+function libro_() {
+  var ss = null;
+  try { ss = SpreadsheetApp.getActiveSpreadsheet(); } catch (e) {}
+  var id = props_().getProperty('LIBRO_ID');
+  if (ss) {
+    if (id !== ss.getId()) props_().setProperty('LIBRO_ID', ss.getId());
     return ss;
-  });
+  }
+  if (id) return SpreadsheetApp.openById(id);
+  throw new Error('MesaQR debe estar pegado dentro de una hoja de cálculo (Extensiones > Apps Script) y hay que ejecutar "instalar" una vez.');
+}
+
+function hojaControl_() {
+  var ss = libro_();
+  if (!ss.getSheetByName('Restaurantes')) {
+    conLock_(function () {
+      if (ss.getSheetByName('Restaurantes')) return;
+      var hojas = ss.getSheets();
+      var sh = (hojas.length === 1 && hojas[0].getLastRow() === 0) ? hojas[0] : ss.insertSheet();
+      sh.setName('Restaurantes');
+      sh.getRange(1, 1, 1, COLS_REST.length).setValues([COLS_REST]).setFontWeight('bold');
+      sh.setFrozenRows(1);
+    });
+  }
+  return ss;
 }
 
 function restaurantes_() {
@@ -150,10 +159,30 @@ function restaurante_(rid) {
 }
 function olvidarRest_(rid) { CacheService.getScriptCache().remove('rest_' + rid); }
 
+/* Cada restaurante tiene sus pestañas: "<id> Menu", "<id> Mesas", "<id> Pedidos"... */
+function libroRest_(rid) {
+  var libro = libro_();
+  return {
+    getSheetByName: function (n) {
+      var nombre = rid + ' ' + n;
+      var sh = libro.getSheetByName(nombre);
+      if (!sh && COLS[n]) {
+        sh = libro.insertSheet(nombre);
+        sh.getRange(1, 1, 1, COLS[n].length).setValues([COLS[n]]).setFontWeight('bold');
+        sh.setFrozenRows(1);
+      }
+      return sh;
+    },
+    getUrl: function () {
+      var sh = libro.getSheetByName(rid + ' Menu');
+      return libro.getUrl() + (sh ? '#gid=' + sh.getSheetId() : '');
+    }
+  };
+}
 function ss_(rid) {
   var r = restaurante_(rid);
   if (!r.activo) throw new Error('Este restaurante está desactivado. Contacta a MesaQR.');
-  return SpreadsheetApp.openById(r.hojaId);
+  return libroRest_(rid);
 }
 
 /* Contador de cambios para que cocina y meseros sólo descarguen si hay algo nuevo */
@@ -186,24 +215,9 @@ var MENU_EJEMPLO = [
   ['Postres', 'Quesadilla salvadoreña', 'Porción', 1.25]
 ];
 
-function carpeta_() {
-  var id = props_().getProperty('CARPETA_ID');
-  if (id) { try { return DriveApp.getFolderById(id); } catch (e) {} }
-  var f = DriveApp.createFolder('MesaQR · Restaurantes');
-  props_().setProperty('CARPETA_ID', f.getId());
-  try { DriveApp.getFileById(hojaControl_().getId()).moveTo(f); } catch (e) {}
-  return f;
-}
-
-function crearHojaRestaurante_(nombre, mesas) {
-  var ss = SpreadsheetApp.create('MesaQR · ' + nombre);
-  var primera = ss.getSheets()[0];
-  Object.keys(COLS).forEach(function (n, i) {
-    var sh = i === 0 ? primera : ss.insertSheet();
-    sh.setName(n);
-    sh.getRange(1, 1, 1, COLS[n].length).setValues([COLS[n]]).setFontWeight('bold');
-    sh.setFrozenRows(1);
-  });
+function crearHojaRestaurante_(rid, mesas) {
+  var ss = libroRest_(rid);
+  Object.keys(COLS).forEach(function (n) { ss.getSheetByName(n); });
   var menu = MENU_EJEMPLO.map(function (m, i) { return [uid_(), m[0], m[1], m[2], m[3], true, '', i + 1]; });
   ss.getSheetByName('Menu').getRange(2, 1, menu.length, menu[0].length).setValues(menu);
   var nm = Math.max(1, Math.min(100, mesas || 6)), filasMesas = [];
@@ -211,8 +225,7 @@ function crearHojaRestaurante_(nombre, mesas) {
   ss.getSheetByName('Mesas').getRange(2, 1, filasMesas.length, 3).setValues(filasMesas);
   ss.getSheetByName('Pedidos').getRange('D:D').setNumberFormat('0');
   ss.getSheetByName('Llamadas').getRange('B:B').setNumberFormat('0');
-  try { DriveApp.getFileById(ss.getId()).moveTo(carpeta_()); } catch (e) {}
-  return ss.getId();
+  return libro_().getId();
 }
 
 /* ============================ Seguridad ============================ */
@@ -224,15 +237,7 @@ function esDueno_(d) {
 function exigirDueno_(d) { if (!esDueno_(d)) throw new Error('Clave de dueño incorrecta.'); }
 
 /* Personal con PIN propio (meseros y cocina) */
-function hojaPersonal_(ss) {
-  var sh = ss.getSheetByName('Personal');
-  if (!sh) {
-    sh = ss.insertSheet('Personal');
-    sh.getRange(1, 1, 1, COLS.Personal.length).setValues([COLS.Personal]).setFontWeight('bold');
-    sh.setFrozenRows(1);
-  }
-  return sh;
-}
+function hojaPersonal_(ss) { return ss.getSheetByName('Personal'); }
 function personal_(rid) {
   var c = CacheService.getScriptCache(), k = 'pers_' + rid, hit = c.get(k);
   if (hit) return JSON.parse(hit);
@@ -290,7 +295,7 @@ var ACCIONES = {
       control: ctrl.getUrl(),
       lista: restaurantes_().map(function (r) {
         return { id: String(r.id), nombre: String(r.nombre), pinAdmin: String(r.pinAdmin), pinPersonal: String(r.pinPersonal),
-          activo: r.activo === true || r.activo === 'TRUE', hoja: 'https://docs.google.com/spreadsheets/d/' + r.hojaId + '/edit',
+          activo: r.activo === true || r.activo === 'TRUE', hoja: libroRest_(String(r.id)).getUrl(),
           creado: r.creado ? Utilities.formatDate(new Date(r.creado), TZ, 'dd/MM/yyyy') : '' };
       })
     };
@@ -303,7 +308,7 @@ var ACCIONES = {
     return restaurantes_().filter(function (r) { return r.activo === true || r.activo === 'TRUE'; }).map(function (r) {
       var o = { id: String(r.id), nombre: String(r.nombre), hoyN: 0, hoyV: 0, mesN: 0, mesV: 0, ultimo: 0 };
       try {
-        filas_(SpreadsheetApp.openById(r.hojaId).getSheetByName('Pedidos')).forEach(function (f) {
+        filas_(libroRest_(String(r.id)).getSheetByName('Pedidos')).forEach(function (f) {
           var t = num_(f.fecha), v = num_(f.total);
           if (t > o.ultimo) o.ultimo = t;
           if (t >= mes) { o.mesN++; o.mesV += v; }
@@ -317,8 +322,8 @@ var ACCIONES = {
     exigirDueno_(d);
     var nombre = txt_(d.nombre, 80);
     if (!nombre) throw new Error('Escribe el nombre del restaurante.');
-    var hojaId = crearHojaRestaurante_(nombre, num_(d.mesas));
-    var id = uid_().slice(0, 8);
+    var id = uid_().slice(0, 6);
+    var hojaId = crearHojaRestaurante_(id, num_(d.mesas));
     var fila = [id, nombre, hojaId, pin_(), pin_(), true, new Date()];
     conLock_(function () { hojaControl_().getSheetByName('Restaurantes').appendRow(fila); });
     return { id: id };
