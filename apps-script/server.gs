@@ -20,8 +20,7 @@ function doGet(e) {
   var html = HTML_APP.replace('"__BOOT__"', function () { return bootTxt; });
   return HtmlService.createHtmlOutput(html)
     .setTitle('MesaQR')
-    .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover')
-    .addMetaTag('google', 'notranslate')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1')
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
 }
 
