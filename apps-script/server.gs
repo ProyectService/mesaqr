@@ -157,6 +157,14 @@ function restaurante_(rid) {
   c.put(k, JSON.stringify(o), 300);
   return o;
 }
+function logo_(rid) {
+  var c = CacheService.getScriptCache(), k = 'logo_' + rid, hit = c.get(k);
+  if (hit !== null) return hit;
+  var r = restaurantes_().filter(function (x) { return String(x.id) === String(rid); })[0];
+  var l = r && r.logo ? String(r.logo) : '';
+  try { c.put(k, l, 3600); } catch (e) {}
+  return l;
+}
 function olvidarRest_(rid) { CacheService.getScriptCache().remove('rest_' + rid); }
 
 /* Cada restaurante tiene sus pestañas: "<id> Menu", "<id> Mesas", "<id> Pedidos"... */
@@ -198,8 +206,8 @@ function versionDe_(rid) {
 var COLS = {
   Menu: ['id', 'categoria', 'nombre', 'descripcion', 'precio', 'disponible', 'foto', 'orden'],
   Mesas: ['id', 'nombre', 'activa'],
-  Pedidos: ['id', 'numero', 'dia', 'fecha', 'mesaId', 'mesa', 'cliente', 'notas', 'productos', 'total', 'estado', 'cobrado', 'tipo', 'cuenta', 'mesero', 'cobradoPor'],
-  Llamadas: ['id', 'fecha', 'mesaId', 'mesa', 'tipo', 'estado', 'detalle', 'atendio'],
+  Pedidos: ['id', 'numero', 'dia', 'fecha', 'mesaId', 'mesa', 'cliente', 'notas', 'productos', 'total', 'estado', 'cobrado', 'tipo', 'cuenta', 'mesero', 'cobradoPor', 'tomadoPor'],
+  Llamadas: ['id', 'fecha', 'mesaId', 'mesa', 'tipo', 'estado', 'detalle', 'atendio', 'atendidaEn'],
   Personal: ['id', 'nombre', 'rol', 'pin', 'activo']
 };
 
@@ -347,42 +355,47 @@ var ACCIONES = {
     var mesa = filas_(ss.getSheetByName('Mesas')).filter(function (m) { return String(m.id) === String(d.mesa); })[0];
     if (!mesa || mesa.activa === false) throw new Error('Este QR ya no es válido. Pide ayuda al mesero.');
     var menu = leerMenu_(ss).filter(function (m) { return m.disponible; });
-    return { restaurante: r.nombre, mesa: String(mesa.nombre), menu: menu, pedidos: pedidosMesa_(ss, d.mesa) };
+    return { restaurante: r.nombre, logo: logo_(d.r), mesa: String(mesa.nombre), menu: menu, pedidos: pedidosMesa_(ss, d.mesa) };
   },
   misPedidos: function (d) {
     return pedidosMesa_(ss_(d.r), d.mesa);
   },
-  pedir: function (d) {
-    var ss = ss_(d.r);
-    var mesa = filas_(ss.getSheetByName('Mesas')).filter(function (m) { return String(m.id) === String(d.mesa); })[0];
-    if (!mesa || mesa.activa === false) throw new Error('Mesa no válida.');
-    var menu = {};
-    leerMenu_(ss).forEach(function (m) { if (m.disponible) menu[m.id] = m; });
-    var items = [], total = 0;
-    (d.items || []).slice(0, 40).forEach(function (it) {
-      var m = menu[it.id], q = Math.floor(num_(it.qty));
-      if (!m || q < 1) return;
-      q = Math.min(q, 50);
-      items.push({ n: m.nombre, q: q, p: m.precio, nota: String(it.nota || '').slice(0, 120) });
-      total += m.precio * q;
-    });
-    if (!items.length) throw new Error('Tu pedido está vacío o algún producto ya no está disponible.');
-    total = Math.round(total * 100) / 100;
-    var paraLlevar = d.tipo === 'llevar';
-    var cuenta = d.separada ? txt_(d.cliente, 60) : '';
-    if (d.separada && !cuenta) throw new Error('Escribe tu nombre para la cuenta separada.');
-    var sh = ss.getSheetByName('Pedidos');
-    var res = conLock_(function () {
-      var dia = hoy_();
-      var numero = filas_(sh, 400).reduce(function (mx, o) { return String(o.dia) === dia ? Math.max(mx, num_(o.numero)) : mx; }, 0) + 1;
-      var id = uid_();
-      agregar_(sh, 'Pedidos', { id: id, numero: numero, dia: "'" + dia, fecha: Date.now(), mesaId: String(mesa.id), mesa: String(mesa.nombre),
-        cliente: txt_(d.cliente, 60), notas: txt_(d.notas, 300), productos: JSON.stringify(items), total: total, estado: 'nuevo', cobrado: false,
-        tipo: paraLlevar ? 'llevar' : 'mesa', cuenta: cuenta });
-      return { id: id, numero: numero, total: total };
+  pedir: function (d) { return crearPedido_(d, ''); },
+  pedirMesero: function (d) {
+    var quien = auth_(d);
+    var res = crearPedido_(d, quien.nombre || (quien.rol === 'admin' ? 'Administrador' : 'Personal'));
+    // Si la mesa estaba llamando al mesero, queda atendida por quien tomó el pedido
+    var sh = ss_(d.r).getSheetByName('Llamadas');
+    conLock_(function () {
+      filas_(sh, 150).forEach(function (c) {
+        if (String(c.mesaId) === String(d.mesa) && c.estado === 'pendiente' && (c.tipo === 'mesero' || c.tipo === 'tomar_pedido')) {
+          setCol_(sh, c._fila, 'estado', 'atendida');
+          setCol_(sh, c._fila, 'atendidaEn', Date.now());
+          if (quien.nombre) setCol_(sh, c._fila, 'atendio', quien.nombre);
+        }
+      });
     });
     marcarCambio_(d.r);
     return res;
+  },
+  menuPersonal: function (d) {
+    auth_(d);
+    var ss = ss_(d.r);
+    return { menu: leerMenu_(ss).filter(function (m) { return m.disponible; }),
+      mesas: filas_(ss.getSheetByName('Mesas')).filter(function (m) { return m.activa !== false && String(m.activa).toUpperCase() !== 'FALSE'; })
+        .map(function (m) { return { id: String(m.id), nombre: String(m.nombre) }; }) };
+  },
+  guardarLogo: function (d) {
+    exigirAdmin_(d);
+    var logo = String(d.logo || '');
+    if (logo && !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+\/=]+$/.test(logo)) throw new Error('La imagen no es válida.');
+    if (logo.length > 45000) throw new Error('La imagen es muy grande. Prueba con otra más sencilla.');
+    var sh = hojaControl_().getSheetByName('Restaurantes');
+    var f = buscarFila_(sh, d.r);
+    if (!f) throw new Error('No encontrado');
+    setCol_(sh, f, 'logo', logo);
+    CacheService.getScriptCache().remove('logo_' + d.r);
+    return true;
   },
   llamar: function (d) {
     if (!TIPOS_LLAMADA[d.tipo]) throw new Error('Tipo no válido');
@@ -404,7 +417,7 @@ var ACCIONES = {
   entrar: function (d) {
     var r = restaurante_(d.r);
     var a = auth_(d);
-    return { rol: a.rol, nombre: a.nombre, tipo: a.tipo || '', restaurante: r.nombre };
+    return { rol: a.rol, nombre: a.nombre, tipo: a.tipo || '', restaurante: r.nombre, logo: logo_(d.r) };
   },
   tablero: function (d) {
     rol_(d);
@@ -433,7 +446,7 @@ var ACCIONES = {
     var quien = auth_(d);
     var sh = ss_(d.r).getSheetByName('Llamadas');
     var f = buscarFila_(sh, d.id);
-    if (f) { setCol_(sh, f, 'estado', 'atendida'); if (quien.nombre) setCol_(sh, f, 'atendio', quien.nombre); }
+    if (f) { setCol_(sh, f, 'estado', 'atendida'); setCol_(sh, f, 'atendidaEn', Date.now()); if (quien.nombre) setCol_(sh, f, 'atendio', quien.nombre); }
     marcarCambio_(d.r);
     return true;
   },
@@ -471,7 +484,12 @@ var ACCIONES = {
     var atendidas = {};
     filas_(ss.getSheetByName('Llamadas')).forEach(function (c) {
       var t = num_(c.fecha);
-      if (c.atendio && t >= desde && t < hasta) atendidas[c.atendio] = (atendidas[c.atendio] || 0) + 1;
+      if (c.atendio && t >= desde && t < hasta) {
+        var a = atendidas[c.atendio] = atendidas[c.atendio] || { n: 0, ms: 0, conTiempo: 0 };
+        a.n++;
+        var fin = num_(c.atendidaEn);
+        if (fin > t && fin - t < 3 * 3600000) { a.ms += fin - t; a.conTiempo++; }
+      }
     });
     return { atendidas: atendidas, pedidos: lista, anterior: { pedidos: prev.length, ventas: prev.reduce(function (a, o) { return a + o.total; }, 0) }, categorias: cat };
   },
@@ -480,7 +498,7 @@ var ACCIONES = {
     var ss = ss_(d.r);
     return { menu: leerMenu_(ss), mesas: filas_(ss.getSheetByName('Mesas')).map(function (m) {
       return { id: String(m.id), nombre: String(m.nombre), activa: m.activa !== false && m.activa !== 'FALSE' }; }),
-      hoja: ss.getUrl(), pinPersonal: restaurante_(d.r).pinPersonal };
+      hoja: ss.getUrl(), pinPersonal: restaurante_(d.r).pinPersonal, logo: logo_(d.r) };
   },
   guardarProducto: function (d) {
     exigirAdmin_(d);
@@ -547,6 +565,39 @@ var ACCIONES = {
   }
 };
 
+function crearPedido_(d, tomadoPor) {
+  var ss = ss_(d.r);
+  var mesa = filas_(ss.getSheetByName('Mesas')).filter(function (m) { return String(m.id) === String(d.mesa); })[0];
+  if (!mesa || mesa.activa === false) throw new Error('Mesa no válida.');
+  var menu = {};
+  leerMenu_(ss).forEach(function (m) { if (m.disponible) menu[m.id] = m; });
+  var items = [], total = 0;
+  (d.items || []).slice(0, 40).forEach(function (it) {
+    var m = menu[it.id], q = Math.floor(num_(it.qty));
+    if (!m || q < 1) return;
+    q = Math.min(q, 50);
+    items.push({ n: m.nombre, q: q, p: m.precio, nota: String(it.nota || '').slice(0, 120) });
+    total += m.precio * q;
+  });
+  if (!items.length) throw new Error('Tu pedido está vacío o algún producto ya no está disponible.');
+  total = Math.round(total * 100) / 100;
+  var paraLlevar = d.tipo === 'llevar';
+  var cuenta = d.separada ? txt_(d.cliente, 60) : '';
+  if (d.separada && !cuenta) throw new Error(tomadoPor ? 'Escribe el nombre de la persona para la cuenta separada.' : 'Escribe tu nombre para la cuenta separada.');
+  var sh = ss.getSheetByName('Pedidos');
+  var res = conLock_(function () {
+    var dia = hoy_();
+    var numero = filas_(sh, 400).reduce(function (mx, o) { return String(o.dia) === dia ? Math.max(mx, num_(o.numero)) : mx; }, 0) + 1;
+    var id = uid_();
+    agregar_(sh, 'Pedidos', { id: id, numero: numero, dia: "'" + dia, fecha: Date.now(), mesaId: String(mesa.id), mesa: String(mesa.nombre),
+      cliente: txt_(d.cliente, 60), notas: txt_(d.notas, 300), productos: JSON.stringify(items), total: total, estado: 'nuevo', cobrado: false,
+      tipo: paraLlevar ? 'llevar' : 'mesa', cuenta: cuenta, tomadoPor: tomadoPor || '' });
+    return { id: id, numero: numero, total: total };
+  });
+  marcarCambio_(d.r);
+  return res;
+}
+
 function leerMenu_(ss) {
   return filas_(ss.getSheetByName('Menu')).filter(function (m) { return String(m.nombre).trim(); }).map(function (m) {
     return { id: String(m.id), categoria: String(m.categoria || 'General'), nombre: String(m.nombre), descripcion: String(m.descripcion || ''),
@@ -561,7 +612,7 @@ function pedidoObj_(o) {
   return { id: String(o.id), numero: num_(o.numero), dia: String(o.dia), t: num_(o.fecha), mesa: String(o.mesa), mesaId: String(o.mesaId),
     cliente: String(o.cliente || ''), notas: String(o.notas || ''), items: items, total: num_(o.total), estado: String(o.estado),
     cobrado: o.cobrado === true || o.cobrado === 'TRUE', tipo: String(o.tipo || 'mesa'), cuenta: String(o.cuenta || ''),
-    mesero: String(o.mesero || ''), cobradoPor: String(o.cobradoPor || '') };
+    mesero: String(o.mesero || ''), cobradoPor: String(o.cobradoPor || ''), tomadoPor: String(o.tomadoPor || '') };
 }
 
 function pedidosMesa_(ss, mesaId) {
