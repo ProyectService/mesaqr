@@ -32,13 +32,31 @@ function onOpen() {
   SpreadsheetApp.getUi().createMenu('MesaQR')
     .addItem('🔗 Ver mis enlaces y PIN', 'verEnlaces')
     .addItem('🏠 Abrir mi panel de dueño', 'abrirPanel')
+    .addSeparator()
+    .addItem('⚙ Corregir la dirección de mi app', 'guardarDireccion')
     .addToUi();
 }
 
+/* La dirección buena es la que termina en /exec. Se guarda sola cuando alguien abre la app.
+   (Fuera de la app, Google a veces da la dirección de prueba /dev, que no sirve para clientes.) */
 function urlApp_() {
-  var u = props_().getProperty('URL_APP');
-  if (!u) { try { u = ScriptApp.getService().getUrl(); } catch (e) {} }
-  return u || '';
+  var u = props_().getProperty('URL_APP') || '';
+  if (!/\/exec$/.test(u)) {
+    var g = '';
+    try { g = ScriptApp.getService().getUrl() || ''; } catch (e) {}
+    u = /\/exec$/.test(g) ? g : '';
+  }
+  return u;
+}
+
+function guardarDireccion() {
+  var ui = SpreadsheetApp.getUi();
+  var r = ui.prompt('Dirección de MesaQR', 'Pega la dirección de tu aplicación web (la que termina en /exec). La encuentras en Apps Script → Implementar → Gestionar implementaciones.', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  var u = String(r.getResponseText() || '').trim().replace(/\?.*$/, '');
+  if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(u)) { ui.alert('Esa dirección no termina en /exec. Revisa y vuelve a intentar.'); return; }
+  props_().setProperty('URL_APP', u);
+  ui.alert('¡Listo! Ya puedes usar "Ver mis enlaces y PIN".');
 }
 
 function htmlEsc_(v) {
@@ -58,9 +76,11 @@ function verEnlaces() {
   };
   var h = css;
   if (!url) {
-    h += '<p class="warn">Todavía no hay dirección. Primero ve a <b>Extensiones → Apps Script → Implementar → Nueva implementación</b> y abre una vez la dirección que termina en <b>/exec</b>.</p>';
+    h += '<p class="warn">Todavía no tengo la dirección de tu app. Abre una vez la dirección que termina en <b>/exec</b> (la de tu panel de dueño) y vuelve aquí. ' +
+      'O usa el menú <b>MesaQR → Corregir la dirección de mi app</b> y pégala ahí.</p>';
   } else {
-    h += '<h2>Tu panel de dueño</h2>' + fila('Aquí creas y ves todos tus restaurantes (entras con tu clave de dueño)', url);
+    h += '<p class="warn" style="margin-top:0">Si al abrir un enlace Google dice <b>"No se pudo abrir el archivo"</b>, es porque Chrome tiene varias cuentas abiertas. Toca <b>Copiar</b> y pega el enlace en una ventana de incógnito (Ctrl+Shift+N).</p>' +
+      '<h2>Tu panel de dueño</h2>' + fila('Aquí creas y ves todos tus restaurantes (entras con tu clave de dueño)', url);
     var lista = restaurantes_();
     if (!lista.length) h += '<p class="m">Todavía no tienes restaurantes. Créalos desde tu panel de dueño.</p>';
     lista.slice().reverse().forEach(function (r) {
@@ -89,7 +109,7 @@ function abrirPanel() {
   var h = url
     ? '<div style="font:15px Arial,sans-serif;text-align:center;padding:10px"><p>Toca el botón para abrir tu panel en otra pestaña.</p>' +
       '<a href="' + htmlEsc_(url) + '" target="_blank" onclick="setTimeout(function(){google.script.host.close()},500)" style="display:inline-block;background:#ea580c;color:#fff;padding:12px 22px;border-radius:8px;font-weight:bold;text-decoration:none">Abrir mi panel</a></div>'
-    : '<p style="font:14px Arial">Primero implementa la aplicación web (Implementar → Nueva implementación) y abre una vez la dirección /exec.</p>';
+    : '<p style="font:14px Arial">Todavía no tengo la dirección de tu app. Usa el menú MesaQR → Corregir la dirección de mi app y pega la dirección que termina en /exec.</p>';
   SpreadsheetApp.getUi().showModalDialog(HtmlService.createHtmlOutput(h).setWidth(360).setHeight(160), 'MesaQR');
 }
 
