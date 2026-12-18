@@ -10,8 +10,10 @@ var VERSION_MESAQR = '1.0';
 
 function doGet(e) {
   var p = (e && e.parameter) || {};
+  var urlApp = ScriptApp.getService().getUrl();
+  try { if (urlApp && /\/exec$/.test(urlApp) && props_().getProperty('URL_APP') !== urlApp) props_().setProperty('URL_APP', urlApp); } catch (err) {}
   var boot = {
-    url: ScriptApp.getService().getUrl(),
+    url: urlApp,
     r: String(p.r || ''),
     mesa: String(p.mesa || ''),
     p: String(p.p || '')
@@ -22,6 +24,73 @@ function doGet(e) {
     .setTitle('MesaQR')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1')
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+/* ============ Menú "MesaQR" en la barra de la hoja de cálculo ============ */
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('MesaQR')
+    .addItem('🔗 Ver mis enlaces y PIN', 'verEnlaces')
+    .addItem('🏠 Abrir mi panel de dueño', 'abrirPanel')
+    .addToUi();
+}
+
+function urlApp_() {
+  var u = props_().getProperty('URL_APP');
+  if (!u) { try { u = ScriptApp.getService().getUrl(); } catch (e) {} }
+  return u || '';
+}
+
+function htmlEsc_(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; });
+}
+
+function verEnlaces() {
+  var url = urlApp_();
+  var css = '<style>body{font:14px Arial,sans-serif;color:#1c140f;margin:0}h2{font-size:18px;margin:16px 0 6px}h3{font-size:15px;margin:14px 0 4px}' +
+    '.f{display:flex;gap:6px;margin:4px 0}.f input{flex:1;padding:7px;border:1px solid #ddd;border-radius:6px;font-size:13px}' +
+    'button,a.b{background:#ea580c;color:#fff;border:0;border-radius:6px;padding:7px 12px;font-weight:bold;cursor:pointer;text-decoration:none;font-size:13px}' +
+    '.c{border:1px solid #eee;border-radius:10px;padding:10px 12px;margin:10px 0}.m{color:#6f625a;font-size:12px}.pin{font-size:18px;font-weight:bold;margin-right:16px}' +
+    'details summary{cursor:pointer;color:#c2410c;font-weight:bold;margin-top:8px}.warn{background:#fef3c7;padding:10px;border-radius:8px}</style>';
+  var fila = function (etiqueta, enlace) {
+    return '<div class="m">' + htmlEsc_(etiqueta) + '</div><div class="f"><input readonly value="' + htmlEsc_(enlace) + '" onclick="this.select()">' +
+      '<button onclick="cp(this)">Copiar</button><a class="b" href="' + htmlEsc_(enlace) + '" target="_blank">Abrir</a></div>';
+  };
+  var h = css;
+  if (!url) {
+    h += '<p class="warn">Todavía no hay dirección. Primero ve a <b>Extensiones → Apps Script → Implementar → Nueva implementación</b> y abre una vez la dirección que termina en <b>/exec</b>.</p>';
+  } else {
+    h += '<h2>Tu panel de dueño</h2>' + fila('Aquí creas y ves todos tus restaurantes (entras con tu clave de dueño)', url);
+    var lista = restaurantes_();
+    if (!lista.length) h += '<p class="m">Todavía no tienes restaurantes. Créalos desde tu panel de dueño.</p>';
+    lista.slice().reverse().forEach(function (r) {
+      var rid = String(r.id);
+      var activo = r.activo === true || r.activo === 'TRUE';
+      h += '<div class="c"><h3>' + htmlEsc_(r.nombre) + (activo ? '' : ' (desactivado)') + '</h3>' +
+        fila('Enlace del restaurante: administrador, cocina y meseros', url + '?r=' + rid) +
+        '<div style="margin-top:6px"><span class="m">PIN administrador</span> <span class="pin">' + htmlEsc_(r.pinAdmin) + '</span>' +
+        '<span class="m">PIN general del personal</span> <span class="pin">' + htmlEsc_(r.pinPersonal) + '</span></div>';
+      try {
+        var pers = filas_(libroRest_(rid).getSheetByName('Personal')).filter(function (p) { return p.activo !== false && String(p.activo).toUpperCase() !== 'FALSE'; });
+        if (pers.length) h += '<div class="m" style="margin-top:6px">PIN de cada persona: ' + pers.map(function (p) { return '<b>' + htmlEsc_(p.nombre) + '</b> ' + htmlEsc_(p.pin); }).join(' · ') + '</div>';
+        var mesas = filas_(libroRest_(rid).getSheetByName('Mesas'));
+        if (mesas.length) h += '<details><summary>Enlaces de las mesas (' + mesas.length + ')</summary>' +
+          mesas.map(function (m) { return fila(String(m.nombre), url + '?r=' + rid + '&mesa=' + m.id); }).join('') + '</details>';
+      } catch (e) {}
+      h += '</div>';
+    });
+  }
+  h += '<script>function cp(b){var i=b.parentNode.querySelector("input");i.select();try{document.execCommand("copy");b.textContent="¡Copiado!";setTimeout(function(){b.textContent="Copiar"},1500)}catch(e){}}</script>';
+  SpreadsheetApp.getUi().showModalDialog(HtmlService.createHtmlOutput(h).setWidth(720).setHeight(560), 'Mis enlaces de MesaQR');
+}
+
+function abrirPanel() {
+  var url = urlApp_();
+  var h = url
+    ? '<div style="font:15px Arial,sans-serif;text-align:center;padding:10px"><p>Toca el botón para abrir tu panel en otra pestaña.</p>' +
+      '<a href="' + htmlEsc_(url) + '" target="_blank" onclick="setTimeout(function(){google.script.host.close()},500)" style="display:inline-block;background:#ea580c;color:#fff;padding:12px 22px;border-radius:8px;font-weight:bold;text-decoration:none">Abrir mi panel</a></div>'
+    : '<p style="font:14px Arial">Primero implementa la aplicación web (Implementar → Nueva implementación) y abre una vez la dirección /exec.</p>';
+  SpreadsheetApp.getUi().showModalDialog(HtmlService.createHtmlOutput(h).setWidth(360).setHeight(160), 'MesaQR');
 }
 
 /** Único punto de entrada para el navegador (google.script.run.api). */
@@ -43,6 +112,7 @@ function api(accion, d) {
  *  pide los permisos y prepara la hoja de cálculo donde se guarda todo. */
 function instalar() {
   var ss = hojaControl_();
+  try { onOpen(); } catch (e) {}
   Logger.log('LISTO. MesaQR quedó instalado en la hoja "' + ss.getName() + '".');
   Logger.log('Ahora toca Implementar > Nueva implementación.');
 }
